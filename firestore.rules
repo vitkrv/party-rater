@@ -21,8 +21,13 @@ service cloud.firestore {
         && e.tags is list && e.tags.size() <= 6 && e.tags.hasOnly(['restaurant', 'cafe', 'sport', 'outdoors', 'culture', 'other']);
     }
     function validInvite(t) { return t is string && t.matches('[0-9a-f]{48}'); }
+    function validDisplayName(name) {
+      return name is string && name.size() <= 100 && name.matches('.*\\S.*');
+    }
     function validPreferences(data) {
-      return data.keys().hasOnly(['theme']) && data.theme in ['warm-night', 'dark-green-glow'];
+      return data.keys().hasOnly(['theme', 'displayName']) && data.keys().hasAny(['theme', 'displayName'])
+        && (!('theme' in data) || data.theme in ['warm-night', 'dark-green-glow'])
+        && (!('displayName' in data) || validDisplayName(data.displayName));
     }
     function validCreated(e) {
       return e.keys().hasOnly(['name','link','tags','host','members','active','blocked','phase','current','order','revealed','priority','labels','ready','scored','createdAt','updatedAt'])
@@ -149,11 +154,13 @@ service cloud.firestore {
           && request.resource.data.name is string && request.resource.data.name.size() <= 100
           && request.resource.data.done == [] && request.resource.data.last == '';
         allow update: if signed() && uid == me() && allowed(getAfter(eventPath(id)).data)
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['done','last'])
+          && (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name'])
+            && request.resource.data.name == get(/databases/$(database)/documents/preferences/$(uid)).data.displayName
+          || (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['done','last'])
           && !(request.resource.data.last in resource.data.done)
           && request.resource.data.done == resource.data.done.concat([request.resource.data.last])
           && mayVote(eventData(id), request.resource.data.last)
-          && existsAfter(votePath(id, request.resource.data.last, uid));
+          && existsAfter(votePath(id, request.resource.data.last, uid))));
         allow delete: if deletingHost(eventData(id));
       }
       match /private/invite {

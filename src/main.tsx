@@ -1,7 +1,8 @@
 import { StrictMode, useEffect, useState, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { getRedirectResult, onAuthStateChanged, signOut, type User } from 'firebase/auth'
-import { auth, createEvent, fetchEventRating, joinEvent, login, saveTheme, usesPopupLogin, validateCachedAccess, watchHistory, watchTheme } from './data'
+import { auth, createEvent, fetchEventRating, joinEvent, login, saveDisplayName, saveTheme, usesPopupLogin,
+  validateCachedAccess, watchHistory, watchPreferences, type Preferences } from './data'
 import { type EventData } from './domain'
 import { dateOf, forget, forgetEvent, read, save, savedEventIds, setTrusted, trusted } from './cache'
 import { formatScore, localized, translator, type Key, type Lang, type Translate } from './i18n'
@@ -24,7 +25,7 @@ function useOnline() {
   }, [])
   return online
 }
-type RouteState = { profileFrom?: string; fromHistory?: boolean }
+type RouteState = { profileFrom?: string; fromHistory?: boolean; assessmentDismissed?: boolean }
 function navigate(path: string, state: RouteState | null = null, replace = false) {
   if (replace) history.replaceState(state, '', path)
   else history.pushState(state, '', path)
@@ -63,14 +64,16 @@ function App() {
   const [route, setRoute] = useState(location.pathname)
   const [lang, setLang] = useState<Lang>(() => localStorage.getItem('lang') === 'en' ? 'en' : 'uk')
   const [user, setUser] = useState<User | null | undefined>(auth ? undefined : null)
-  const [themePreference, setThemePreference] = useState<{ uid: string; theme: ThemeId }>()
+  const [preferences, setPreferences] = useState<{ uid: string; settings: Preferences }>()
   const [error, setError] = useState<Key>()
   const [signing, setSigning] = useState(false)
   const online = useOnline()
   const t = translator(lang)
   const uid = user?.uid
-  const theme = uid && themePreference?.uid === uid ? themePreference.theme :
-    uid ? resolveTheme(read(uid, 'theme')) : defaultTheme
+  const settings = uid && preferences?.uid === uid ? preferences.settings : undefined
+  const theme = settings?.theme ?? (uid ? resolveTheme(read(uid, 'theme')) : defaultTheme)
+  const displayName = (settings ? settings.displayName : uid ? read<string>(uid, 'displayName') : undefined) ??
+    user?.displayName ?? ''
   useEffect(() => {
     document.documentElement.lang = lang
     localStorage.setItem('lang', lang)
@@ -90,9 +93,13 @@ function App() {
   }, [])
   useEffect(() => {
     if (!uid) return
-    return watchTheme(uid, (theme, confirmed) => {
-      setThemePreference({ uid, theme })
-      if (confirmed) save(uid, 'theme', theme)
+    return watchPreferences(uid, (settings, confirmed) => {
+      setPreferences({ uid, settings })
+      if (confirmed) {
+        save(uid, 'theme', settings.theme)
+        if (settings.displayName) save(uid, 'displayName', settings.displayName)
+        else forget(uid, 'displayName')
+      }
     })
   }, [uid])
   useEffect(() => {
@@ -109,7 +116,7 @@ function App() {
   }, [user, online])
   const profileOpen = route === '/profile'
   const profileFrom = profileOpen ? history.state?.profileFrom as string | undefined : undefined
-  const [page, id] = (profileFrom ?? route).split('/').filter(Boolean)
+  const [page, id, eventView] = (profileFrom ?? route).split('/').filter(Boolean)
   const profileVisible = profileOpen && Boolean(user)
   let content: ReactNode
   if (user === undefined) content = <p role="status">{t('loading')}</p>
@@ -144,6 +151,9 @@ function App() {
   </Card>
   else if (page === 'join' && validId.test(id ?? '')) content = <Join key={id} id={id} user={user} online={online} t={t}/>
   else if (page === 'event' && validId.test(id ?? '')) content = <EventRoom key={user.uid + id} id={id} user={user} online={online} t={t} lang={lang}
+    assessmentOpen={eventView === 'assessment'} autoOpenAssessment={!profileVisible && !history.state?.assessmentDismissed}
+    onAssessmentChange={(open, dismissed) => navigate('/event/' + id + (open ? '/assessment' : ''),
+      dismissed ? { assessmentDismissed: true } : null, true)}
     onDeleted={() => { if (location.pathname === '/event/' + id) navigate('/', null, true) }}/>
   else if (page) content = <Card><p>{t('unavailable')}</p><button onClick={() => navigate('/')}>{t('home')}</button></Card>
   else content = <History key={user.uid} user={user} online={online} t={t} lang={lang}/>
@@ -158,17 +168,21 @@ function App() {
     {!online && <p className="offline" role="status">{t('offline')}</p>}
     {(!profileVisible || profileFrom) && <main key={user?.uid ?? 'guest'} hidden={profileVisible}>{content}</main>}
     {profileVisible && user && <main key={'profile:' + user.uid}><Profile user={user} lang={lang} setLang={setLang}
-      theme={theme} online={online} t={t}/></main>}
+      theme={theme} displayName={displayName} online={online} t={t}/></main>}
     <Install t={t}/>
   </div>
 }
 
-function Profile({ user, lang, setLang, theme, online, t }: {
-  user: User; lang: Lang; setLang: (v: Lang) => void; theme: ThemeId; online: boolean; t: Translate
+function Profile({ user, lang, setLang, theme, displayName, online, t }: {
+  user: User; lang: Lang; setLang: (v: Lang) => void; theme: ThemeId; displayName: string; online: boolean; t: Translate
 }) {
   const [keep, setKeep] = useState(() => trusted(user.uid))
   const [pendingTheme, setPendingTheme] = useState<ThemeId>()
   const [themeError, setThemeError] = useState(false)
+  const [nameDraft, setNameDraft] = useState<string>()
+  const [savingName, setSavingName] = useState(false)
+  const [nameMessage, setNameMessage] = useState<'displayNameSaved' | 'displayNameSaveFailed' | 'displayNameSyncFailed'>()
+  const name = nameDraft ?? displayName
   async function chooseTheme(value: ThemeId) {
     setPendingTheme(value)
     setThemeError(false)
@@ -176,7 +190,26 @@ function Profile({ user, lang, setLang, theme, online, t }: {
     catch { setThemeError(true) }
     finally { setPendingTheme(undefined) }
   }
-  return <Card><h1>{t('profile')}</h1><p>{user.displayName || user.email}</p>
+  return <Card><h1>{t('profile')}</h1>
+    <form className="stack" onSubmit={async event => {
+      event.preventDefault()
+      const trimmed = name.trim()
+      if (!online || savingName || !trimmed) return
+      setSavingName(true)
+      setNameMessage(undefined)
+      try {
+        const complete = await saveDisplayName(user.uid, trimmed)
+        setNameDraft(undefined)
+        setNameMessage(complete ? 'displayNameSaved' : 'displayNameSyncFailed')
+      } catch { setNameMessage('displayNameSaveFailed') }
+      finally { setSavingName(false) }
+    }}>
+      <label>{t('displayName')}<input value={name} maxLength={100} autoComplete="nickname" required disabled={savingName}
+        onChange={event => { setNameDraft(event.target.value); setNameMessage(undefined) }}/></label>
+      <div className="actions"><button type="submit" disabled={!online || savingName || !name.trim() ||
+        (name.trim() === displayName && nameMessage !== 'displayNameSyncFailed')}>{t('saveDisplayName')}</button></div>
+      {nameMessage && <p role={nameMessage === 'displayNameSaved' ? 'status' : 'alert'}>{t(nameMessage)}</p>}
+    </form>
     <div className="row"><span>{t('language')}</span><Language lang={lang} set={setLang}/></div>
     <fieldset disabled={!online || pendingTheme !== undefined}><legend>{t('theme')}</legend>
       <div className="theme-options">
@@ -189,7 +222,10 @@ function Profile({ user, lang, setLang, theme, online, t }: {
     </fieldset>
     <label className="check"><input type="checkbox" checked={keep} onChange={e => {
       setKeep(e.target.checked); setTrusted(user.uid, e.target.checked)
-      if (e.target.checked) save(user.uid, 'theme', theme)
+      if (e.target.checked) {
+        save(user.uid, 'theme', theme)
+        if (displayName) save(user.uid, 'displayName', displayName)
+      }
     }}/>{t('trusted')}</label>
     <button onClick={() => { forget(user.uid); void signOut(auth!) }}>{t('signOut')}</button>
   </Card>

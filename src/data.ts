@@ -1,8 +1,8 @@
 import { initializeApp } from 'firebase/app'
 import { connectAuthEmulator, getAuth, GoogleAuthProvider, signInWithPopup, signInWithRedirect, type User } from 'firebase/auth'
 import {
-  arrayUnion, average as firestoreAverage, collection, connectFirestoreEmulator, doc, getAggregateFromServer, getDocFromServer, getFirestore, limit,
-  onSnapshot, orderBy, query, runTransaction, serverTimestamp, setDoc, where, writeBatch,
+  arrayUnion, average as firestoreAverage, collection, connectFirestoreEmulator, doc, getAggregateFromServer, getDocFromServer, getDocsFromServer, getFirestore, limit,
+  onSnapshot, orderBy, query, runTransaction, serverTimestamp, setDoc, updateDoc, where, writeBatch,
   type DocumentSnapshot, type Firestore,
 } from 'firebase/firestore'
 import { average, canReveal, defaults, missedCategories, nextCategory, ratedCategories, validScore, type Details, type EventData, type Member, type Note, type Vote } from './domain'
@@ -38,22 +38,46 @@ const invite = (id: string) => doc(event(id), 'private', 'invite')
 const noop = () => {}
 const preferences = (uid: string) => doc(db(), 'preferences', uid)
 
-export function watchTheme(uid: string, onChange: (theme: ThemeId, confirmed: boolean) => void) {
+export type Preferences = { theme: ThemeId; displayName?: string }
+
+export function watchPreferences(uid: string, onChange: (settings: Preferences, confirmed: boolean) => void) {
   return onSnapshot(preferences(uid), { includeMetadataChanges: true }, snapshot => {
     if (!snapshot.metadata.fromCache || snapshot.metadata.hasPendingWrites) {
-      onChange(resolveTheme(snapshot.data()?.theme), !snapshot.metadata.hasPendingWrites)
+      const data = snapshot.data()
+      onChange({ theme: resolveTheme(data?.theme), displayName: data?.displayName }, !snapshot.metadata.hasPendingWrites)
     }
   }, noop)
 }
 
 export function saveTheme(uid: string, theme: ThemeId) {
-  return setDoc(preferences(uid), { theme })
+  return setDoc(preferences(uid), { theme }, { merge: true })
+}
+
+export async function saveDisplayName(uid: string, displayName: string) {
+  await setDoc(preferences(uid), { displayName }, { merge: true })
+  try {
+    const events = await getDocsFromServer(query(collection(db(), 'events'), where('members', 'array-contains', uid)))
+    const active = events.docs.filter(snap => !snap.data().deleting)
+    let complete = true
+    for (let offset = 0; offset < active.length; offset += 10) {
+      const results = await Promise.allSettled(active.slice(offset, offset + 10).map(async snap => {
+        try { await updateDoc(member(snap.id, uid), { name: displayName }) }
+        catch (error) { if (await validateCachedAccess(snap.id) !== false) throw error }
+      }))
+      if (results.some(result => result.status === 'rejected')) complete = false
+    }
+    return complete
+  } catch { return false }
 }
 const token = () => Array.from(crypto.getRandomValues(new Uint8Array(24)), x => x.toString(16).padStart(2, '0')).join('')
 const asEvent = (s: DocumentSnapshot) => ({ ...s.data(), id: s.id }) as EventData
-const person = (u: User) => ({ name: (u.displayName || 'Google').slice(0, 100), done: [], last: '' })
+async function person(u: User) {
+  const snap = await getDocFromServer(preferences(u.uid))
+  return { name: (snap.data()?.displayName || u.displayName || 'Google').slice(0, 100), done: [], last: '' }
+}
 
 export async function createEvent(u: User, details: Details) {
+  const profile = await person(u)
   const ref = doc(collection(db(), 'events'))
   const batch = writeBatch(db())
   batch.set(ref, {
@@ -61,7 +85,7 @@ export async function createEvent(u: User, details: Details) {
     labels: {}, members: [u.uid], active: [u.uid], blocked: [], ready: [], scored: [],
     createdAt: serverTimestamp(), updatedAt: serverTimestamp(),
   })
-  batch.set(member(ref.id, u.uid), person(u))
+  batch.set(member(ref.id, u.uid), profile)
   batch.set(invite(ref.id), { token: token() })
   await batch.commit()
   return ref.id
@@ -76,7 +100,7 @@ export async function joinEvent(id: string, secret: string, u: User) {
   const batch = writeBatch(db())
   batch.set(doc(event(id), 'proofs', u.uid), { token: secret })
   batch.update(event(id), { members: arrayUnion(u.uid) })
-  batch.set(member(id, u.uid), person(u))
+  batch.set(member(id, u.uid), await person(u))
   try { await batch.commit() } catch (error) {
     // A second tab may have admitted the same account first.
     if (!(await getDocFromServer(event(id)).catch(() => null))?.exists()) throw error

@@ -9,16 +9,27 @@ import { Card, DetailsForm } from './controls'
 import { Icon } from './icons'
 
 const categoryName = (e: EventData, id: string, t: Translate) => e.labels[id] ?? localized(id, t)
-type RoomProps = { id: string; user: User; online: boolean; t: Translate; lang: Lang; onDeleted: () => void }
+const SCORE_SAVE_DELAY_MS = 1500
+type RoomProps = {
+  id: string; user: User; online: boolean; t: Translate; lang: Lang; onDeleted: () => void;
+  assessmentOpen: boolean; autoOpenAssessment: boolean; onAssessmentChange: (open: boolean, dismissed?: boolean) => void
+}
+const isLive = (event: EventData) => event.phase === 'voting' || event.phase === 'revealed'
 
 export function EventRoom(props: RoomProps) {
-  const { id, user, online, t, onDeleted } = props
+  const { id, user, online, t, onDeleted, assessmentOpen, autoOpenAssessment, onAssessmentChange } = props
   const [e, setEvent] = useState<EventData>()
   const [failed, setFailed] = useState(false)
   const [deleting, setDeleting] = useState(false)
   const [deleteFailed, setDeleteFailed] = useState(false)
   const deleteDialog = useRef<HTMLDialogElement>(null)
   const cancelDelete = useRef<HTMLButtonElement>(null)
+  const live = Boolean(e && !e.deleting && isLive(e))
+  useEffect(() => {
+    if (!e || !online) return
+    if (live && !assessmentOpen && autoOpenAssessment) onAssessmentChange(true)
+    else if (!live && assessmentOpen) onAssessmentChange(false)
+  }, [e, live, online, assessmentOpen, autoOpenAssessment, onAssessmentChange])
   useEffect(() => {
     if (!online) return
     return watchEvent(id, data => {
@@ -47,7 +58,7 @@ export function EventRoom(props: RoomProps) {
   if (!e) return <p role="status">{t('loading')}</p>
   return <>
     {e.deleting ? <Card><h1>{e.name}</h1></Card> : <LiveRoom {...props} event={e}/>}
-    {e.host === user.uid && <Card>
+    {e.host === user.uid && !(live && assessmentOpen) && <Card>
       {deleteFailed && <p role="alert">{t('deleteEventFailed')}</p>}
       <button className="danger" aria-haspopup="dialog" onClick={() => {
         deleteDialog.current?.showModal()
@@ -68,7 +79,7 @@ export function EventRoom(props: RoomProps) {
   </>
 }
 
-function LiveRoom({ id, event: e, user, t, lang }: RoomProps & { event: EventData }) {
+function LiveRoom({ id, event: e, user, t, lang, assessmentOpen, onAssessmentChange }: RoomProps & { event: EventData }) {
   const [people, setPeople] = useState<Record<string, Member>>()
   const [votes, setVotes] = useState<Record<string, Vote[]>>({})
   const [groupVotes, setGroupVotes] = useState<Record<string, Vote[]>>({})
@@ -80,7 +91,10 @@ function LiveRoom({ id, event: e, user, t, lang }: RoomProps & { event: EventDat
   const [showComments, setShowComments] = useState(e.phase === 'finished')
   const [selectedCategory, setSelectedCategory] = useState<string>()
   const [custom, setCustom] = useState('')
-  const [newCategory, setNewCategory] = useState(false)
+  const [addingCategory, setAddingCategory] = useState(false)
+  const [categoryError, setCategoryError] = useState(false)
+  const categoryDialog = useRef<HTMLDialogElement>(null)
+  const categoryInput = useRef<HTMLInputElement>(null)
   const [invite, setInvite] = useState('')
   const [copied, setCopied] = useState(false)
   const host = e.host === user.uid
@@ -91,12 +105,19 @@ function LiveRoom({ id, event: e, user, t, lang }: RoomProps & { event: EventDat
   const eligible = e.phase === 'finished' ? e.order : e.revealed
   const readable = eligible.filter(cid => done?.includes(cid))
   const score = eventRating(e, groupVotes, readable)
-  const selected = selectedCategory && eligible.includes(selectedCategory) ? selectedCategory : undefined
+  const live = isLive(e)
+  const inAssessment = live && assessmentOpen
+  const selected = !inAssessment && selectedCategory && eligible.includes(selectedCategory) ? selectedCategory : undefined
   const catchingUp = !active && e.phase !== 'finished' && e.phase !== 'lobby' && missed.length > 0
-  const category = selected || (catchingUp ? missed[0] : e.phase === 'voting' && active ? e.current : undefined)
+  const category = inAssessment
+    ? (catchingUp ? missed[0] : e.phase === 'voting' && active ? e.current : undefined)
+    : selected
   const listenIds = [...new Set([...readable, ...(category ? [category] : [])])].sort().join('|')
   const groupIds = readable.join('|')
   const cacheKey = 'event:' + id
+  useEffect(() => {
+    if (inAssessment) window.scrollTo(0, 0)
+  }, [inAssessment, e.current])
   useEffect(() => watchPeople(id, setPeople), [id])
   useEffect(() => {
     if (!showComments) return
@@ -128,7 +149,78 @@ function LiveRoom({ id, event: e, user, t, lang }: RoomProps & { event: EventDat
   }
   const action = (...args: Parameters<typeof changeEvent> extends [string, User, ...infer A] ? A : never) =>
     run(() => changeEvent(id, user, ...args), args[0] === 'restore' ? 'restoreError' : 'failed')
-  const displayCategory = category || (e.phase === 'revealed' ? e.current : undefined)
+  const canAddCategory = host && Object.keys(e.labels).length < 10
+  const addCategory = canAddCategory && <button aria-haspopup="dialog" disabled={busy || addingCategory} onClick={() => {
+    setCustom('')
+    setCategoryError(false)
+    categoryDialog.current?.showModal()
+    categoryInput.current?.focus()
+  }}>{t('addNewCategory')}</button>
+  const addCategoryDialog = canAddCategory && <dialog className="confirmation-dialog" ref={categoryDialog}
+    aria-labelledby="add-category-title">
+    <form className="stack" onSubmit={async (event: FormEvent) => {
+      event.preventDefault()
+      if (addingCategory || !custom.trim()) return
+      setAddingCategory(true)
+      setCategoryError(false)
+      try {
+        await changeEvent(id, user, 'category', { label: custom.trim() })
+        categoryDialog.current?.close()
+      } catch { setCategoryError(true) }
+      finally { setAddingCategory(false) }
+    }}>
+      <h2 id="add-category-title">{t('addNewCategory')}</h2>
+      <label>{t('categoryName')}<input ref={categoryInput} value={custom} onChange={event => setCustom(event.target.value)}
+        maxLength={60} required disabled={addingCategory}/></label>
+      {categoryError && <p role="alert">{t('failed')}</p>}
+      <div className="actions confirmation-actions">
+        <button type="button" disabled={addingCategory} onClick={() => categoryDialog.current?.close()}>{t('cancel')}</button>
+        <button className="primary" disabled={addingCategory || !custom.trim()}>{t('addCategory')}</button>
+      </div>
+    </form>
+  </dialog>
+  const rating = <>
+    {(inAssessment || e.phase === 'lobby') && !active && !catchingUp && done && <Card>
+      {e.phase === 'revealed' && <p>{t('revealed')}</p>}
+      <button className="primary" disabled={busy} onClick={() => void action('activate')}>{t('enter')}</button>
+    </Card>}
+    {inAssessment && catchingUp && <p className="notice" role="status">{t('catchup')} · {missed.length}</p>}
+    {category && <Rating key={category} title={categoryName(e, category, t)}
+      value={(groupVotes[category] ?? votes[category])?.find(v => v.uid === user.uid)?.score} t={t} showIcon={!inAssessment}
+      onSave={async score => {
+        await saveVote(id, category, user, score)
+        if (catchingUp && !selected) await changeEvent(id, user, 'activate')
+      }}
+      onClose={selected ? () => setSelectedCategory(undefined) : undefined}
+      footer={saving => active && e.phase === 'voting' && category === e.current ? <>
+        <p className="muted" role="status">{e.active.filter(uid => e.ready.includes(uid)).length}/{e.active.length} {t('voted')}</p>
+        <progress max={e.active.length} value={e.active.filter(uid => e.ready.includes(uid)).length} aria-label={t('voted')}/>
+        {host ? <div className="assessment-actions">
+          {addCategory}
+          <button className="primary" disabled={!canReveal(e) || busy || saving || addingCategory}
+            onClick={() => void action('reveal', { category })}>{t('reveal')}</button>
+        </div>
+          : done?.includes(category) && <p>{t('wait')}</p>}
+      </> : null}/>}
+    {inAssessment && e.phase === 'revealed' && !catchingUp && <Card className="assessment-results">
+      <h2>{categoryName(e, e.current, t)}</h2>
+      {readable.includes(e.current) && <VoteList votes={groupVotes[e.current] ?? []} people={people} lang={lang} t={t}/>}
+      {host ? <div className="assessment-actions">
+        {addCategory}
+        <button className="primary" disabled={busy || addingCategory} onClick={() => void action('advance', { category: e.current })}>
+          {t(next ? 'next' : 'finish')}</button>
+      </div> : <p className="muted">{t('revealed')}</p>}
+    </Card>}
+  </>
+  if (inAssessment) return <section className="live-assessment" aria-label={t('voting')}>
+      <div className="row live-heading"><h1>{e.name}</h1>
+        <button className="ghost icon-button" aria-label={t('closeAssessment')} title={t('closeAssessment')}
+          onClick={() => onAssessmentChange(false, true)}><Icon name="close"/></button>
+      </div>
+      {error && <p className="notice" role="alert">{t(error)}</p>}
+      {rating}
+      {addCategoryDialog}
+    </section>
   return <>
     <Card className="event-head">
       <EventTitle name={e.name} score={score} t={t} lang={lang}/>
@@ -147,6 +239,9 @@ function LiveRoom({ id, event: e, user, t, lang }: RoomProps & { event: EventDat
       {editing && <DetailsForm t={t} disabled={busy} existing={e} onCancel={() => setEditing(false)}
         onSave={async (details, order) => { await changeEvent(id, user, 'details', { details, order }); setEditing(false) }}/>}
     </Card>
+    {live && <button className="primary open-assessment-dock" onClick={() => onAssessmentChange(true)}>
+      {t('openAssessment')}
+    </button>}
     {error && <p className="notice" role="alert">{t(error)}</p>}
     {e.phase === 'lobby' && <Card>
       <h2>{t('categories')}</h2>
@@ -154,41 +249,7 @@ function LiveRoom({ id, event: e, user, t, lang }: RoomProps & { event: EventDat
       {host && !e.order.length && <p>{t('needCategory')}</p>}
       {host && <button className="primary" disabled={busy || !e.order.length} onClick={() => void action('start')}>{t('start')}</button>}
     </Card>}
-    {!active && !catchingUp && e.phase !== 'finished' && done && <Card>
-      {e.phase === 'revealed' && <p>{t('revealed')}</p>}
-      <button className="primary" disabled={busy} onClick={() => void action('activate')}>{t('enter')}</button>
-    </Card>}
-    {catchingUp && !selected && <p className="notice" role="status">{t('catchup')} · {missed.length}</p>}
-    {displayCategory && category && <Rating key={category} title={categoryName(e, category, t)}
-      value={(groupVotes[category] ?? votes[category])?.find(v => v.uid === user.uid)?.score} t={t} busy={busy}
-      onSave={score => run(async () => {
-        await saveVote(id, category, user, score)
-        if (selected) setSelectedCategory(undefined)
-        if (catchingUp) await changeEvent(id, user, 'activate')
-      })}
-      onCancel={selected ? () => setSelectedCategory(undefined) : undefined}
-      footer={active && e.phase === 'voting' && category === e.current ? <>
-        <p className="muted" role="status">{e.active.filter(uid => e.ready.includes(uid)).length}/{e.active.length} {t('voted')}</p>
-        <progress max={e.active.length} value={e.active.filter(uid => e.ready.includes(uid)).length} aria-label={t('voted')}/>
-        {host ? <button className="primary" disabled={!canReveal(e) || busy} onClick={() => void action('reveal', { category })}>{t('reveal')}</button>
-          : done?.includes(category) && <p>{t('wait')}</p>}
-      </> : null}/>}
-    {e.phase === 'revealed' && !selected && !catchingUp && <Card>
-      <h2>{categoryName(e, e.current, t)}</h2>
-      {readable.includes(e.current) && <VoteList votes={groupVotes[e.current] ?? []} people={people} lang={lang} t={t}/>}
-      {host ? <button className="primary" disabled={busy} onClick={() => void action('advance', { category: e.current })}>
-        {t(next ? 'next' : 'finish')}</button> : <p className="muted">{t('revealed')}</p>}
-    </Card>}
-    {host && Object.keys(e.labels).length < 10 && <Card>
-      {newCategory ? <form className="stack" onSubmit={(f: FormEvent) => {
-        f.preventDefault()
-        if (!custom.trim()) return
-        void run(async () => { await changeEvent(id, user, 'category', { label: custom.trim() }); setCustom(''); setNewCategory(false) })
-      }}><label>{t('categoryName')}<input value={custom} onChange={v => setCustom(v.target.value)} maxLength={60} required/></label>
-        <div className="actions"><button className="primary" disabled={busy || !custom.trim()}>{t('save')}</button>
-          <button type="button" onClick={() => setNewCategory(false)}>{t('cancel')}</button></div>
-      </form> : <button onClick={() => setNewCategory(true)}>+ {t('addCategory')}</button>}
-    </Card>}
+    {rating}
     {eligible.length > 0 && <Results e={e} votes={groupVotes} people={people} t={t} lang={lang}
       readable={readable} score={score}
       select={cid => setSelectedCategory(cid)} canSelect={cid => !catchingUp || readable.includes(cid)}/>}
@@ -221,29 +282,88 @@ function EventTitle({ name, score, t, lang }: { name: string; score: number | nu
   </div>
 }
 
-function Rating({ title, value, t, busy, footer, onSave, onCancel }: {
-  title: string; value?: number; t: Translate; busy: boolean; footer: ReactNode;
-  onSave: (v: number) => void; onCancel?: () => void
+function Rating({ title, value, t, footer, onSave, onClose, showIcon }: {
+  title: string; value?: number; t: Translate; footer: (saving: boolean) => ReactNode;
+  onSave: (v: number) => Promise<void>; onClose?: () => void; showIcon: boolean
 }) {
   const [draft, setDraft] = useState<number>()
+  const [saving, setSaving] = useState(false)
+  const [failed, setFailed] = useState(false)
+  const saveTimer = useRef<number | undefined>(undefined)
+  const queued = useRef<number | undefined>(undefined)
+  const writing = useRef(false)
+  const dragging = useRef(false)
   const selected = draft ?? value
+  async function saveQueuedScores() {
+    if (writing.current) return
+    writing.current = true
+    try {
+      while (queued.current !== undefined) {
+        const next = queued.current
+        queued.current = undefined
+        try { await onSave(next) }
+        catch {
+          if (queued.current === undefined && saveTimer.current === undefined) {
+            setDraft(undefined)
+            setFailed(true)
+          }
+        }
+      }
+    } finally {
+      writing.current = false
+      setSaving(saveTimer.current !== undefined)
+    }
+  }
+  function select(score: number) {
+    setDraft(score)
+    setFailed(false)
+    setSaving(true)
+    queued.current = undefined
+    window.clearTimeout(saveTimer.current)
+    // Keep the final scheduled selection if the host advances and this control unmounts.
+    saveTimer.current = window.setTimeout(() => {
+      saveTimer.current = undefined
+      queued.current = score
+      void saveQueuedScores()
+    }, SCORE_SAVE_DELAY_MS)
+  }
   return <Card className="rating">
     <h2>{title}</h2>
     <div className="rating-body">
-      <fieldset className="scale"><legend>{t('score')}</legend>
-        {Array.from({ length: 11 }, (_, i) => 10 - i).map(n => <label key={n}>
-          <input type="radio" name="score" value={n} checked={selected === n} onChange={() => setDraft(n)}/>
-          <span>{n}</span>
-        </label>)}
-      </fieldset>
-      <div className="score-value"><img alt="" src="/mark.svg" width="106" height="106"/>
+      <div className="score-value">{showIcon && <img alt="" src="/mark.svg" width="106" height="106"/>}
         <output aria-live="polite">{selected ?? '—'}</output>
-        <span className="muted">{t(selected === undefined ? 'choose' : 'score')}</span>
+        <div className="score-caption">
+          <span className="muted">{t(selected === undefined ? 'choose' : 'score')}</span>
+          <span className="score-save-status" role="status">{saving && <>
+            <span className="score-spinner" aria-hidden="true"/>
+            <span className="visually-hidden">{t('savingScore')}</span>
+          </>}</span>
+        </div>
+      </div>
+      <div className="scale" role="group" aria-label={t('score')}>
+        {Array.from({ length: 11 }, (_, i) => 10 - i).map(n => <button key={n} type="button"
+          aria-pressed={selected === n} onClick={() => void select(n)}>{n}</button>)}
+      </div>
+      <div className="slider-control">
+        <span className="slider-arrow" aria-hidden="true" style={{ gridRow: 11 - (selected ?? 0) }}/>
+        <input type="range" className="score-slider" value={selected ?? 0} min={0} max={10} step={1}
+          aria-label={t('scoreSlider')} aria-orientation="vertical"
+          onPointerDown={event => { dragging.current = true; event.currentTarget.setPointerCapture(event.pointerId) }}
+          onChange={event => {
+            const score = Number(event.currentTarget.value)
+            if (dragging.current) setDraft(score)
+            else void select(score)
+          }}
+          onPointerUp={event => {
+            dragging.current = false
+            void select(Number(event.currentTarget.value))
+          }}
+          onPointerCancel={() => { dragging.current = false; setDraft(undefined) }}/>
       </div>
     </div>
-    <button className="primary" disabled={selected === undefined || busy} onClick={() => { if (selected !== undefined) onSave(selected) }}>{t('submit')}</button>
-    {onCancel && <button onClick={onCancel}>{t('cancel')}</button>}
-    {footer}
+    {failed && <p role="alert">{t('failed')}</p>}
+    {onClose && <button disabled={saving} onClick={onClose}>{t('closeRating')}</button>}
+    {footer(saving)}
   </Card>
 }
 function VoteList({ votes, people, t, lang }: { votes: Vote[]; people?: Record<string, Member>; t: Translate; lang: Lang }) {
@@ -262,7 +382,7 @@ function Results({ e, votes, people, t, lang, readable, score, select, canSelect
     {categories.map(cid => <details key={cid}><summary><span>{categoryName(e, cid, t)}</span>
       <span>{readable.includes(cid) ? formatScore(average((votes[cid] ?? []).map(v => v.score)), lang) : '—'}</span>
     </summary>{readable.includes(cid) ? <VoteList votes={votes[cid] ?? []} people={people} t={t} lang={lang}/> : <p>{t('pending')}</p>}
-      {select && canSelect?.(cid) && <button onClick={() => { select(cid); window.scrollTo({ top: 0 }) }}>{t('submit')}</button>}
+      {select && canSelect?.(cid) && <button onClick={() => { select(cid); window.scrollTo({ top: 0 }) }}>{t('editScore')}</button>}
     </details>)}
   </Card>
 }

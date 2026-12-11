@@ -1,0 +1,1 @@
+{"indexes":[{"collectionGroup":"events","queryScope":"COLLECTION","fields":[{"fieldPath":"members","arrayConfig":"CONTAINS"},{"fieldPath":"updatedAt","order":"DESCENDING"}]}],"fieldOverrides":[]}

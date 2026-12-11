@@ -1,0 +1,207 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signed() { return request.auth != null; }
+    function me() { return request.auth.uid; }
+    function eventPath(id) { return /databases/$(database)/documents/events/$(id); }
+    function personPath(id, uid) { return /databases/$(database)/documents/events/$(id)/people/$(uid); }
+    function votePath(id, cid, uid) { return /databases/$(database)/documents/events/$(id)/categories/$(cid)/votes/$(uid); }
+    function proofPath(id, uid) { return /databases/$(database)/documents/events/$(id)/proofs/$(uid); }
+    function invitePath(id) { return /databases/$(database)/documents/events/$(id)/private/invite; }
+    function eventData(id) { return get(eventPath(id)).data; }
+    function deleting(e) { return e.get('deleting', false) == true; }
+    function allowed(e) { return signed() && me() in e.members && !deleting(e); }
+    function host(e) { return signed() && me() == e.host; }
+    function deletingHost(e) { return host(e) && deleting(e); }
+    function deletedPath(id) { return /databases/$(database)/documents/deletedEvents/$(id); }
+    function defaults() { return ['atmosphere', 'enjoyment', 'food']; }
+    function validMetadata(e) {
+      return e.name is string && e.name.size() > 0 && e.name.size() <= 100
+        && e.link is string && e.link.size() <= 2048 && (e.link == '' || e.link.matches('https?://.+'))
+        && e.tags is list && e.tags.size() <= 6 && e.tags.hasOnly(['restaurant', 'cafe', 'sport', 'outdoors', 'culture', 'other']);
+    }
+    function validInvite(t) { return t is string && t.matches('[0-9a-f]{48}'); }
+    function validPreferences(data) {
+      return data.keys().hasOnly(['theme']) && data.theme in ['warm-night', 'dark-green-glow'];
+    }
+    function validCreated(e) {
+      return e.keys().hasOnly(['name','link','tags','host','members','active','blocked','phase','current','order','revealed','priority','labels','ready','scored','createdAt','updatedAt'])
+        && host(e) && e.members == [me()] && e.active == [me()] && e.blocked == []
+        && e.phase == 'lobby' && e.current == '' && e.ready == [] && e.revealed == [] && e.priority == [] && e.scored == []
+        && e.labels == {} && e.order is list && e.order.hasOnly(defaults())
+        && e.order.size() == e.order.toSet().size() && e.get('createdAt', request.time) == request.time
+        && e.updatedAt == request.time && validMetadata(e);
+    }
+    function join(id, old, next, fields) {
+      return signed() && !(me() in old.members) && !(me() in old.blocked) && old.members.size() < 20
+        && fields.hasOnly(['members']) && next.members == old.members.concat([me()])
+        && getAfter(proofPath(id, me())).data.token == get(invitePath(id)).data.token
+        && existsAfter(personPath(id, me()));
+    }
+    function activeChange(id, old, next, fields) {
+      return allowed(old) && fields.hasOnly(['active','ready'])
+        && ((me() != old.host && me() in old.active
+            && next.active == old.active.removeAll([me()]) && next.ready == old.ready.removeAll([me()]))
+          || (!(me() in old.active) && old.phase != 'finished'
+            && next.active == old.active.concat([me()])
+            && get(personPath(id, me())).data.done.hasAll(old.revealed)
+            && (next.ready == old.ready || (old.phase == 'voting'
+                && next.ready == old.ready.concat([me()])
+                && existsAfter(votePath(id, old.current, me()))))));
+    }
+    function readiness(id, old, next, fields) {
+      return allowed(old) && fields.hasOnly(['ready']) && old.phase == 'voting'
+        && me() in old.active && !(me() in old.ready) && next.ready == old.ready.concat([me()])
+        && existsAfter(votePath(id, old.current, me()));
+    }
+    function remove(old, next, fields) {
+      let uid = next.blocked[next.blocked.size()-1];
+      return fields.hasOnly(['members','active','ready','blocked','updatedAt'])
+        && uid != old.host && uid in old.members && !(uid in old.blocked)
+        && next.blocked == old.blocked.concat([uid])
+        && next.members == old.members.removeAll([uid])
+        && next.active == old.active.removeAll([uid]) && next.ready == old.ready.removeAll([uid]);
+    }
+    function restore(id, old, next, fields) {
+      let uid = next.members[next.members.size()-1];
+      return fields.hasOnly(['members','blocked','updatedAt']) && uid in old.blocked
+        && old.members.size() < 20 && next.members == old.members.concat([uid])
+        && next.blocked == old.blocked.removeAll([uid]) && exists(personPath(id, uid));
+    }
+    function metadata(old, next, fields) {
+      return fields.hasOnly(['name','link','tags','order','updatedAt']) && validMetadata(next)
+        && (next.order == old.order || (old.phase == 'lobby'
+          && next.order.hasAll(old.labels.keys()) && next.order.hasOnly(defaults().concat(old.labels.keys()))
+          && next.order.size() == next.order.toSet().size()));
+    }
+    function category(old, next, fields) {
+      let cid = next.order[next.order.size()-1];
+      return fields.hasOnly(['order','labels','priority','updatedAt']) && next.labels is map
+        && old.labels.size() < 10 && !(cid in defaults()) && !(cid in old.order) && cid.matches('[a-f0-9-]{36}')
+        && next.order == old.order.concat([cid]) && next.labels.keys().hasAll([cid])
+        && next.labels.diff(old.labels).affectedKeys().hasOnly([cid])
+        && next.labels[cid] is string && next.labels[cid].size() > 0 && next.labels[cid].size() <= 60
+        && next.priority == (old.phase in ['voting','revealed'] ? old.priority.concat([cid]) : old.priority);
+    }
+    function transition(old, next, fields) {
+      let remaining = old.order.removeAll(old.revealed);
+      return (old.phase == 'lobby' && old.order.size() > 0 && fields.hasOnly(['phase','current','updatedAt'])
+          && next.phase == 'voting' && next.current == old.order[0])
+        || (old.phase == 'voting' && fields.hasOnly(['phase','revealed','updatedAt'])
+          && next.phase == 'revealed' && old.active.size() > 0 && old.ready.hasAll(old.active)
+          && next.revealed == old.revealed.concat([old.current]))
+        || (old.phase == 'revealed' && fields.hasOnly(['phase','current','ready','priority','updatedAt'])
+          && next.ready == [] && ((remaining.size() == 0 && next.phase == 'finished'
+            && next.current == '' && next.priority == [])
+          || (remaining.size() > 0 && next.phase == 'voting'
+            && next.current == (old.priority.size() > 0 ? old.priority[0] : remaining[0])
+            && next.priority == old.priority.removeAll([next.current]))));
+    }
+    function validEventUpdate(id) {
+      let old = resource.data;
+      let next = request.resource.data;
+      let fields = next.diff(old).affectedKeys();
+      return !deleting(old) && (fields.hasAny(['deleting'])
+        ? host(old) && fields.hasOnly(['deleting']) && deleting(next)
+        : fields.hasAny(['updatedAt']) ? (host(old) && next.updatedAt == request.time
+          && (fields.hasAny(['blocked']) ? (next.blocked.size() > old.blocked.size()
+              ? remove(old, next, fields) : restore(id, old, next, fields))
+            : fields.hasAny(['phase']) ? transition(old, next, fields)
+            : fields.hasAny(['labels']) ? category(old, next, fields)
+            : metadata(old, next, fields)))
+        : fields.hasAny(['members']) ? join(id, old, next, fields)
+        : fields.hasAny(['active']) ? activeChange(id, old, next, fields)
+        : fields.hasAny(['scored']) ? firstIndependentVote(id, old, next, fields)
+        : readiness(id, old, next, fields));
+    }
+    function firstIndependentVote(id, old, next, fields) {
+      let cid = next.scored[next.scored.size()-1];
+      return allowed(old) && old.phase == 'finished' && fields.hasOnly(['scored'])
+        && cid in old.order && !(cid in old.scored) && !(cid in old.revealed)
+        && next.scored == old.scored.concat([cid]) && existsAfter(votePath(id, cid, me()));
+    }
+    function mayVote(e, cid) {
+      return allowed(e) && cid in e.order && (e.phase == 'finished' || cid in e.revealed
+        || (e.phase == 'voting' && e.current == cid && me() in e.active));
+    }
+    function validVote(id, cid, uid) {
+      let data = request.resource.data;
+      let next = getAfter(eventPath(id)).data;
+      return signed() && me() == uid && mayVote(eventData(id), cid) && allowed(next)
+        && data.keys().hasOnly(['score']) && data.score is int && data.score >= 0 && data.score <= 10
+        && cid in getAfter(personPath(id, uid)).data.done
+        && (next.phase != 'finished' || cid in next.revealed || cid in next.scored)
+        && (next.phase != 'voting' || next.current != cid || !(uid in next.active) || uid in next.ready);
+    }
+    match /events/{id} {
+      allow get: if allowed(resource.data) || deletingHost(resource.data);
+      // History queries still use the membership index. The client hides events being deleted from guests.
+      allow list: if signed() && me() in resource.data.members;
+      allow create: if signed() && validCreated(request.resource.data)
+        && !existsAfter(deletedPath(id)) && existsAfter(personPath(id, me())) && existsAfter(invitePath(id));
+      allow update: if signed() && validEventUpdate(id);
+      allow delete: if deletingHost(resource.data) && existsAfter(deletedPath(id));
+
+      match /people/{uid} {
+        allow read: if allowed(eventData(id));
+        allow create: if signed() && uid == me() && allowed(getAfter(eventPath(id)).data)
+          && request.resource.data.keys().hasOnly(['name','done','last'])
+          && request.resource.data.name is string && request.resource.data.name.size() <= 100
+          && request.resource.data.done == [] && request.resource.data.last == '';
+        allow update: if signed() && uid == me() && allowed(getAfter(eventPath(id)).data)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['done','last'])
+          && !(request.resource.data.last in resource.data.done)
+          && request.resource.data.done == resource.data.done.concat([request.resource.data.last])
+          && mayVote(eventData(id), request.resource.data.last)
+          && existsAfter(votePath(id, request.resource.data.last, uid));
+        allow delete: if deletingHost(eventData(id));
+      }
+      match /private/invite {
+        allow get: if host(eventData(id)) && !deleting(eventData(id));
+        allow create: if host(getAfter(eventPath(id)).data)
+          && !deleting(getAfter(eventPath(id)).data)
+          && request.resource.data.keys().hasOnly(['token']) && validInvite(request.resource.data.token);
+        allow delete: if deletingHost(eventData(id));
+      }
+      match /proofs/{uid} {
+        allow create: if signed() && uid == me() && allowed(getAfter(eventPath(id)).data)
+          && request.resource.data.keys().hasOnly(['token']) && validInvite(request.resource.data.token)
+          && request.resource.data.token == get(invitePath(id)).data.token;
+        allow delete: if deletingHost(eventData(id));
+      }
+      match /categories/{cid}/votes/{uid} {
+        function groupRead() {
+          let e = eventData(id);
+          return (cid in e.revealed || (e.phase == 'finished' && cid in e.order))
+            && cid in get(personPath(id, me())).data.done;
+        }
+        allow get: if allowed(eventData(id)) && (me() == uid || groupRead());
+        allow list: if allowed(eventData(id)) && groupRead();
+        allow create, update: if validVote(id, cid, uid);
+        allow delete: if deletingHost(eventData(id));
+      }
+      match /comments/{uid} {
+        function validComment() {
+          let c = request.resource.data;
+          return allowed(eventData(id)) && allowed(getAfter(eventPath(id)).data) && me() == uid
+            && c.keys().hasOnly(['text','createdAt','updatedAt']) && c.text is string
+            && c.text.matches('(?s).{1,500}') && c.updatedAt == request.time;
+        }
+        allow read: if allowed(eventData(id));
+        allow create: if validComment() && request.resource.data.createdAt == request.time;
+        allow update: if validComment() && request.resource.data.createdAt == resource.data.createdAt;
+        allow delete: if deletingHost(eventData(id));
+      }
+    }
+    match /preferences/{uid} {
+      allow get: if signed() && me() == uid;
+      allow create, update: if signed() && me() == uid && validPreferences(request.resource.data);
+    }
+    // Reserve deleted IDs without retaining event or participant data.
+    match /deletedEvents/{id} {
+      allow create: if deletingHost(eventData(id)) && !existsAfter(eventPath(id))
+        && request.resource.data.keys().hasOnly(['deletedAt'])
+        && request.resource.data.deletedAt == request.time;
+    }
+  }
+}

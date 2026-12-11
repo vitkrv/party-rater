@@ -1,0 +1,30 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { average, overall, canReveal, nextCategory, missedCategories, characterCount, safeLink, validScore } from '../src/domain.ts'
+test('equal category weights include zero and omit unrated categories', () => {
+  const atmosphere = [{score: 8}, {score: 10}]
+  assert.equal(overall([atmosphere, [{score: 4}], []]), 6.5)
+  assert.equal(overall([atmosphere, [{score: 4}, {score: 0}]]), 5.5)
+  assert.equal(overall([atmosphere, [{score: 4}, {score: 8}]]), 7.5)
+  assert.equal(average([]), null)
+})
+test('manual reveal requires every active participant', () => {
+  const e = {phase: 'voting', active: ['host', 'guest'], ready: ['host']}
+  assert.equal(canReveal(e), false)
+  assert.equal(canReveal({ ...e, active: ['host'] }), true)
+  assert.equal(canReveal({ ...e, active: [] }), false)
+})
+test('new categories take priority, and catch-up follows reveals', () => {
+  const e = { phase: 'revealed', current: 'a', revealed: ['a'], order: ['a', 'b', 'c', 'd'], priority: ['c','d'] }
+  assert.equal(nextCategory(e), 'c')
+  assert.deepEqual(missedCategories(e, []), ['a'])
+  assert.deepEqual(missedCategories({...e, phase: 'finished'}, ['a', 'c']), ['b', 'd'])
+})
+test('links, scores and comment character counts', () => {
+  assert.equal(safeLink('javascript:alert(1)'), null)
+  assert.equal(safeLink('https://example.org'), 'https://example.org/')
+  assert.equal(characterCount('ї★𐍈'.repeat(100)), 300)
+  assert.equal(validScore(0), true)
+  assert.equal(validScore(10), true)
+  assert.equal(validScore(10.1), false)
+})

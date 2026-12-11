@@ -1,0 +1,271 @@
+import { StrictMode, useEffect, useState, type ReactNode } from 'react'
+import { createRoot } from 'react-dom/client'
+import { getRedirectResult, onAuthStateChanged, signOut, type User } from 'firebase/auth'
+import { auth, createEvent, fetchEventRating, joinEvent, login, saveTheme, usesPopupLogin, validateCachedAccess, watchHistory, watchTheme } from './data'
+import { type EventData } from './domain'
+import { dateOf, forget, forgetEvent, read, save, savedEventIds, setTrusted, trusted } from './cache'
+import { formatScore, localized, translator, type Key, type Lang, type Translate } from './i18n'
+import { EventRoom } from './room'
+import { Card, DetailsForm } from './controls'
+import { Icon } from './icons'
+import { defaultTheme, resolveTheme, themeOptions, type ThemeId } from './themes'
+import './styles.css'
+
+const validId = /^[A-Za-z0-9]{20}$/
+const isOnline = () => navigator.onLine
+
+function useOnline() {
+  const [online, set] = useState(isOnline)
+  useEffect(() => {
+    const update = () => set(isOnline())
+    window.addEventListener('online', update)
+    window.addEventListener('offline', update)
+    return () => { window.removeEventListener('online', update); window.removeEventListener('offline', update) }
+  }, [])
+  return online
+}
+type RouteState = { profileFrom?: string; fromHistory?: boolean }
+function navigate(path: string, state: RouteState | null = null, replace = false) {
+  if (replace) history.replaceState(state, '', path)
+  else history.pushState(state, '', path)
+  dispatchEvent(new PopStateEvent('popstate'))
+}
+function Language({ lang, set }: { lang: Lang; set: (v: Lang) => void }) {
+  return <div className="language">
+    <button lang="uk" aria-label="Українська" aria-pressed={lang === 'uk'} onClick={() => set('uk')}>УКР</button>
+    <button lang="en" aria-label="English (United States)" aria-pressed={lang === 'en'} onClick={() => set('en')}>EN</button>
+  </div>
+}
+type InstallPrompt = Event & { prompt(): Promise<void>; userChoice: Promise<{ outcome: string }> }
+function Install({ t }: { t: Translate }) {
+  const [prompt, setPrompt] = useState<InstallPrompt>()
+  const [dismissed, setDismissed] = useState(() => localStorage.getItem('installDismissed') === 'yes')
+  const standalone = matchMedia('(display-mode: standalone)').matches ||
+    Boolean((navigator as Navigator & { standalone?: boolean }).standalone)
+  const iphone = /iPhone|iPad|iPod/.test(navigator.userAgent) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
+  useEffect(() => {
+    const handle = (e: Event) => { e.preventDefault(); setPrompt(e as InstallPrompt) }
+    const installed = () => setDismissed(true)
+    addEventListener('beforeinstallprompt', handle); addEventListener('appinstalled', installed)
+    return () => { removeEventListener('beforeinstallprompt', handle); removeEventListener('appinstalled', installed) }
+  }, [])
+  if (standalone || dismissed || (!iphone && (!prompt || !matchMedia('(pointer: coarse)').matches))) return null
+  return <aside className="install">
+    {prompt ? <button onClick={async () => { await prompt.prompt(); await prompt.userChoice; setPrompt(undefined) }}>{t('install')}</button>
+      : <p>{t('installHelp')}</p>}
+    <button className="ghost icon-button" aria-label={t('dismiss')} title={t('dismiss')}
+      onClick={() => { setDismissed(true); localStorage.setItem('installDismissed', 'yes') }}><Icon name="close"/></button>
+  </aside>
+}
+
+function App() {
+  const [route, setRoute] = useState(location.pathname)
+  const [lang, setLang] = useState<Lang>(() => localStorage.getItem('lang') === 'en' ? 'en' : 'uk')
+  const [user, setUser] = useState<User | null | undefined>(auth ? undefined : null)
+  const [themePreference, setThemePreference] = useState<{ uid: string; theme: ThemeId }>()
+  const [error, setError] = useState<Key>()
+  const [signing, setSigning] = useState(false)
+  const online = useOnline()
+  const t = translator(lang)
+  const uid = user?.uid
+  const theme = uid && themePreference?.uid === uid ? themePreference.theme :
+    uid ? resolveTheme(read(uid, 'theme')) : defaultTheme
+  useEffect(() => {
+    document.documentElement.lang = lang
+    localStorage.setItem('lang', lang)
+  }, [lang])
+  useEffect(() => {
+    const routeChanged = () => setRoute(location.pathname)
+    addEventListener('popstate', routeChanged)
+    const stop = auth ? onAuthStateChanged(auth, u => {
+      const previous = localStorage.getItem('party-rater-user')
+      if (previous && previous !== u?.uid) forget(previous)
+      if (u) localStorage.setItem('party-rater-user', u.uid)
+      else localStorage.removeItem('party-rater-user')
+      setUser(u)
+    }) : undefined
+    if (auth && !usesPopupLogin) void getRedirectResult(auth).catch(() => setError('authError'))
+    return () => { removeEventListener('popstate', routeChanged); stop?.() }
+  }, [])
+  useEffect(() => {
+    if (!uid) return
+    return watchTheme(uid, (theme, confirmed) => {
+      setThemePreference({ uid, theme })
+      if (confirmed) save(uid, 'theme', theme)
+    })
+  }, [uid])
+  useEffect(() => {
+    const root = document.documentElement
+    root.dataset.theme = theme
+    document.querySelector('meta[name="theme-color"]')
+      ?.setAttribute('content', getComputedStyle(root).getPropertyValue('--background').trim())
+  }, [theme])
+  useEffect(() => {
+    if (!user || !online) return
+    for (const id of savedEventIds(user.uid)) void validateCachedAccess(id).then(access => {
+      if (access === false) forgetEvent(user.uid, id)
+    })
+  }, [user, online])
+  const profileOpen = route === '/profile'
+  const profileFrom = profileOpen ? history.state?.profileFrom as string | undefined : undefined
+  const [page, id] = (profileFrom ?? route).split('/').filter(Boolean)
+  const profileVisible = profileOpen && Boolean(user)
+  let content: ReactNode
+  if (user === undefined) content = <p role="status">{t('loading')}</p>
+  else if (!user) content = <Card className="hero">
+    <img src="/mark.svg" width="144" height="144" alt=""/>
+    <h1>{t('tagline')}</h1><p>{page === 'join' ? t('invited') : t('intro')}</p>
+    {auth ? <button className="primary" disabled={!online || signing} onClick={async () => {
+      setSigning(true); setError(undefined)
+      try { await login() }
+      catch (cause) {
+        const code = (cause as { code?: string }).code
+        if (code === 'auth/unauthorized-domain') setError('authDomainError')
+        else if (code === 'auth/popup-blocked') setError('authPopupError')
+        else if (code !== 'auth/popup-closed-by-user') setError('authError')
+      } finally { setSigning(false) }
+    }}>{t('google')}</button> : <p className="notice">{t('setup')}</p>}
+    {error && <p role="alert">{t(error)}</p>}
+    <Language lang={lang} set={setLang}/>
+  </Card>
+  else if (page === 'new') content = <Card className="create-event">
+    <div className="row"><h1>{t('newEvent')}</h1>
+      <button className="ghost icon-button" aria-label={t('closeNewEvent')} title={t('closeNewEvent')} onClick={() => {
+        if (history.state?.fromHistory) history.back()
+        else navigate('/', null, true)
+      }}><Icon name="close"/></button>
+    </div>
+    <DetailsForm t={t} disabled={!online} submitLabel={t('startEvent')}
+      onSave={async details => {
+        const eventId = await createEvent(user, details)
+        if (location.pathname === '/new') navigate('/event/' + eventId, null, true)
+      }}/>
+  </Card>
+  else if (page === 'join' && validId.test(id ?? '')) content = <Join key={id} id={id} user={user} online={online} t={t}/>
+  else if (page === 'event' && validId.test(id ?? '')) content = <EventRoom key={user.uid + id} id={id} user={user} online={online} t={t} lang={lang}
+    onDeleted={() => { if (location.pathname === '/event/' + id) navigate('/', null, true) }}/>
+  else if (page) content = <Card><p>{t('unavailable')}</p><button onClick={() => navigate('/')}>{t('home')}</button></Card>
+  else content = <History key={user.uid} user={user} online={online} t={t} lang={lang}/>
+  return <div className="app">
+    <header className="header"><a href="/" onClick={e => { e.preventDefault(); navigate('/') }}><img src="/mark.svg" width="37" height="37" alt=""/>Party Rater</a>
+      {user && <button className="ghost icon-button" aria-label={t('profile')} title={t('profile')} aria-expanded={profileOpen}
+        onClick={() => {
+          if (!profileOpen) navigate('/profile', { profileFrom: route })
+          else if (profileFrom) history.back()
+          else navigate('/', null, true)
+        }}><Icon name="profile"/></button>}</header>
+    {!online && <p className="offline" role="status">{t('offline')}</p>}
+    {(!profileVisible || profileFrom) && <main key={user?.uid ?? 'guest'} hidden={profileVisible}>{content}</main>}
+    {profileVisible && user && <main key={'profile:' + user.uid}><Profile user={user} lang={lang} setLang={setLang}
+      theme={theme} online={online} t={t}/></main>}
+    <Install t={t}/>
+  </div>
+}
+
+function Profile({ user, lang, setLang, theme, online, t }: {
+  user: User; lang: Lang; setLang: (v: Lang) => void; theme: ThemeId; online: boolean; t: Translate
+}) {
+  const [keep, setKeep] = useState(() => trusted(user.uid))
+  const [pendingTheme, setPendingTheme] = useState<ThemeId>()
+  const [themeError, setThemeError] = useState(false)
+  async function chooseTheme(value: ThemeId) {
+    setPendingTheme(value)
+    setThemeError(false)
+    try { await saveTheme(user.uid, value) }
+    catch { setThemeError(true) }
+    finally { setPendingTheme(undefined) }
+  }
+  return <Card><h1>{t('profile')}</h1><p>{user.displayName || user.email}</p>
+    <div className="row"><span>{t('language')}</span><Language lang={lang} set={setLang}/></div>
+    <fieldset disabled={!online || pendingTheme !== undefined}><legend>{t('theme')}</legend>
+      <div className="theme-options">
+        {themeOptions.map(option => <label className="check theme-option" key={option.id}>
+          <input type="radio" name="theme" checked={(pendingTheme ?? theme) === option.id} onChange={() => void chooseTheme(option.id)}/>
+          <span className="swatch" data-theme={option.id} aria-hidden="true"/>{t(option.label)}
+        </label>)}
+      </div>
+      {themeError && <p role="alert">{t('themeSaveFailed')}</p>}
+    </fieldset>
+    <label className="check"><input type="checkbox" checked={keep} onChange={e => {
+      setKeep(e.target.checked); setTrusted(user.uid, e.target.checked)
+      if (e.target.checked) save(user.uid, 'theme', theme)
+    }}/>{t('trusted')}</label>
+    <button onClick={() => { forget(user.uid); void signOut(auth!) }}>{t('signOut')}</button>
+  </Card>
+}
+
+function History({ user, online, t, lang }: { user: User; online: boolean; t: Translate; lang: Lang }) {
+  const [events, setEvents] = useState(() => !online ? read<EventData[]>(user.uid, 'history') : undefined)
+  const [more, setMore] = useState(false)
+  const [error, setError] = useState(false)
+  const [size, setSize] = useState(15)
+  useEffect(() => {
+    if (!online) return
+    return watchHistory(user.uid, size, (list, hasMore) => {
+      for (const item of list) if (item.deleting) forgetEvent(user.uid, item.id)
+      setEvents(list.filter(item => !item.deleting || item.host === user.uid))
+      setMore(hasMore); setError(false); save(user.uid, 'history', list.filter(item => !item.deleting))
+    }, () => setError(true))
+  }, [user.uid, online, size])
+  const data = online ? events ?? [] : read<EventData[]>(user.uid, 'history') ?? []
+  return <>
+    <h1>{t('history')}</h1>
+    {error && <p role="alert">{t('failed')}</p>}
+    {!events && !error && <p role="status">{t(online ? 'loading' : 'missingOffline')}</p>}
+    {events && !data.length && <Card><p>{t('empty')}</p></Card>}
+    <div className="event-list">{data.map(event =>
+      <HistoryEntry key={event.id} event={event} uid={user.uid} online={online} t={t} lang={lang}/>)}</div>
+    {online && more && <button onClick={() => setSize(size + 15)}>{t('more')}</button>}
+    <div className="history-action"><button className="primary icon-button new-event-button" aria-label={t('newEvent')}
+      title={t('newEvent')} disabled={!online} onClick={() => navigate('/new', { fromHistory: true })}><Icon name="plus"/></button></div>
+  </>
+}
+
+function HistoryEntry({ event, uid, online, t, lang }: { event: EventData; uid: string; online: boolean; t: Translate; lang: Lang }) {
+  const [score, setScore] = useState<number | null>(null)
+  const scoreKey = 'score:' + event.id
+  useEffect(() => {
+    if (!online) return
+    let current = true
+    setScore(null)
+    void fetchEventRating(event, uid).then(value => {
+      if (!current) return
+      setScore(value)
+      if (value !== null) save(uid, scoreKey, value)
+      else forget(uid, scoreKey)
+    }).catch(() => { if (current) forget(uid, scoreKey) })
+    return () => { current = false }
+  }, [event, uid, online, scoreKey])
+  const rating = online ? score : read<number>(uid, scoreKey) ?? null
+  const created = dateOf(event.createdAt)
+  return <button className="event-preview" onClick={() => navigate('/event/' + event.id)}>
+    <span><strong>{event.name}</strong><small>{created ? <time dateTime={created.toISOString()}>
+      {new Intl.DateTimeFormat(lang === 'uk' ? 'uk-UA' : 'en-US', { dateStyle: 'medium' }).format(created)}
+    </time> : t('creationDateUnavailable')}</small>
+    {event.tags.length > 0 && <span className="muted">{event.tags.map(tag => localized(tag, t)).join(' · ')}</span>}</span>
+    {rating === null ? <span aria-hidden="true">↗</span> : <span className="event-score" aria-label={t('overall') + ' ' + formatScore(rating, lang)}>
+      {formatScore(rating, lang)}
+    </span>}
+  </button>
+}
+
+function Join({ id, user, online, t }: { id: string; user: User; online: boolean; t: Translate }) {
+  const [busy, setBusy] = useState(false)
+  const [failed, setFailed] = useState(false)
+  return <Card><h1>{t('invited')}</h1>{failed && <p role="alert">{t('joinError')}</p>}
+    <button className="primary" disabled={!online || busy} onClick={async () => {
+      setBusy(true); setFailed(false)
+      try {
+        await joinEvent(id, location.hash.slice(1), user)
+        if (location.pathname === '/join/' + id) {
+          history.replaceState(null, '', '/event/' + id)
+          dispatchEvent(new PopStateEvent('popstate'))
+        }
+      } catch { setFailed(true) } finally { setBusy(false) }
+    }}>{t('join')}</button>
+  </Card>
+}
+
+if (import.meta.env.PROD && 'serviceWorker' in navigator) void navigator.serviceWorker.register('/sw.js').catch(() => {})
+createRoot(document.getElementById('root')!).render(<StrictMode><App/></StrictMode>)

@@ -1,0 +1,258 @@
+import { initializeApp } from 'firebase/app'
+import { connectAuthEmulator, getAuth, GoogleAuthProvider, signInWithPopup, signInWithRedirect, type User } from 'firebase/auth'
+import {
+  arrayUnion, average as firestoreAverage, collection, connectFirestoreEmulator, doc, getAggregateFromServer, getDocFromServer, getFirestore, limit,
+  onSnapshot, orderBy, query, runTransaction, serverTimestamp, setDoc, where, writeBatch,
+  type DocumentSnapshot, type Firestore,
+} from 'firebase/firestore'
+import { average, canReveal, defaults, missedCategories, nextCategory, ratedCategories, validScore, type Details, type EventData, type Member, type Note, type Vote } from './domain'
+import { resolveTheme, type ThemeId } from './themes'
+
+export const demo = import.meta.env.VITE_USE_EMULATORS === 'true'
+const projectId = demo ? 'demo-party-rater' : import.meta.env.VITE_FIREBASE_PROJECT_ID
+const apiKey = demo ? 'demo-api-key' : import.meta.env.VITE_FIREBASE_API_KEY
+const app = projectId && apiKey ? initializeApp({
+  projectId, apiKey, authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || projectId + '.firebaseapp.com',
+  appId: import.meta.env.VITE_FIREBASE_APP_ID,
+}) : null
+export const auth = app ? getAuth(app) : null
+const database = app ? getFirestore(app) : null
+if (demo && auth && database) {
+  connectAuthEmulator(auth, 'http://localhost:9099')
+  connectFirestoreEmulator(database, 'localhost', 8080)
+}
+// Local origins do not serve Firebase Hosting's same-origin redirect helper.
+export const usesPopupLogin = demo || import.meta.env.DEV ||
+  ['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname)
+
+export function login() {
+  const provider = new GoogleAuthProvider()
+  return usesPopupLogin ? signInWithPopup(auth!, provider) : signInWithRedirect(auth!, provider)
+}
+const db = () => database as Firestore
+const event = (id: string) => doc(db(), 'events', id)
+const member = (id: string, uid: string) => doc(event(id), 'people', uid)
+const vote = (id: string, cid: string, uid: string) => doc(event(id), 'categories', cid, 'votes', uid)
+const note = (id: string, uid: string) => doc(event(id), 'comments', uid)
+const invite = (id: string) => doc(event(id), 'private', 'invite')
+const noop = () => {}
+const preferences = (uid: string) => doc(db(), 'preferences', uid)
+
+export function watchTheme(uid: string, onChange: (theme: ThemeId, confirmed: boolean) => void) {
+  return onSnapshot(preferences(uid), { includeMetadataChanges: true }, snapshot => {
+    if (!snapshot.metadata.fromCache || snapshot.metadata.hasPendingWrites) {
+      onChange(resolveTheme(snapshot.data()?.theme), !snapshot.metadata.hasPendingWrites)
+    }
+  }, noop)
+}
+
+export function saveTheme(uid: string, theme: ThemeId) {
+  return setDoc(preferences(uid), { theme })
+}
+const token = () => Array.from(crypto.getRandomValues(new Uint8Array(24)), x => x.toString(16).padStart(2, '0')).join('')
+const asEvent = (s: DocumentSnapshot) => ({ ...s.data(), id: s.id }) as EventData
+const person = (u: User) => ({ name: (u.displayName || 'Google').slice(0, 100), done: [], last: '' })
+
+export async function createEvent(u: User, details: Details) {
+  const ref = doc(collection(db(), 'events'))
+  const batch = writeBatch(db())
+  batch.set(ref, {
+    ...details, host: u.uid, phase: 'lobby', current: '', order: [...defaults], revealed: [], priority: [],
+    labels: {}, members: [u.uid], active: [u.uid], blocked: [], ready: [], scored: [],
+    createdAt: serverTimestamp(), updatedAt: serverTimestamp(),
+  })
+  batch.set(member(ref.id, u.uid), person(u))
+  batch.set(invite(ref.id), { token: token() })
+  await batch.commit()
+  return ref.id
+}
+
+export async function joinEvent(id: string, secret: string, u: User) {
+  const existing = await getDocFromServer(event(id)).catch(error => {
+    if (error.code !== 'permission-denied') throw error
+    return null
+  })
+  if (existing?.exists()) { if (asEvent(existing).phase === 'lobby') await changeEvent(id, u, 'activate'); return }
+  const batch = writeBatch(db())
+  batch.set(doc(event(id), 'proofs', u.uid), { token: secret })
+  batch.update(event(id), { members: arrayUnion(u.uid) })
+  batch.set(member(id, u.uid), person(u))
+  try { await batch.commit() } catch (error) {
+    // A second tab may have admitted the same account first.
+    if (!(await getDocFromServer(event(id)).catch(() => null))?.exists()) throw error
+  }
+  const joined = await getDocFromServer(event(id))
+  if (joined.exists() && asEvent(joined).phase === 'lobby') await changeEvent(id, u, 'activate')
+}
+
+export async function validateCachedAccess(id: string) {
+  try {
+    const snap = await getDocFromServer(event(id))
+    return snap.exists() && !snap.data().deleting
+  }
+  catch (error) { return (error as { code?: string }).code === 'permission-denied' ? false : undefined }
+}
+
+export async function deleteEvent(id: string, user: User) {
+  const ref = event(id)
+  const e = await runTransaction(db(), async tx => {
+    const current = asEvent(await tx.get(ref))
+    if (current.host !== user.uid) throw new Error('host')
+    if (!current.deleting) tx.update(ref, { deleting: true })
+    return current
+  })
+  // The roster includes everyone who joined, including participants the host removed.
+  const participants = new Set([...e.members, ...e.blocked])
+  const children = [invite(id)]
+  for (const uid of participants) {
+    children.push(member(id, uid), note(id, uid), doc(ref, 'proofs', uid))
+    for (const cid of e.order) children.push(vote(id, cid, uid))
+  }
+  // Keep the parent until its children are gone. Retrying a partial cleanup is safe.
+  for (let offset = 0; offset < children.length; offset += 150) {
+    const batch = writeBatch(db())
+    children.slice(offset, offset + 150).forEach(child => batch.delete(child))
+    await batch.commit()
+  }
+  const final = writeBatch(db())
+  final.set(doc(db(), 'deletedEvents', id), { deletedAt: serverTimestamp() })
+  final.delete(ref)
+  await final.commit()
+}
+
+export async function fetchEventRating(e: EventData, uid: string) {
+  if (e.phase !== 'finished' || e.deleting) return null
+  const categories = ratedCategories(e)
+  if (!categories.length) return null
+  const done = (await getDocFromServer(member(e.id, uid))).data()?.done as string[] | undefined
+  if (!done || !categories.every(cid => done.includes(cid))) return null
+  const results = await Promise.all(categories.map(cid => getAggregateFromServer(
+    collection(event(e.id), 'categories', cid, 'votes'), { score: firestoreAverage('score') },
+  )))
+  return average(results.map(result => result.data().score).filter((score): score is number => score !== null))
+}
+
+export async function copyInvite(id: string) {
+  const snap = await getDocFromServer(invite(id))
+  return location.origin + '/join/' + id + '#' + snap.data()?.token
+}
+
+type Action = 'start' | 'reveal' | 'advance' | 'activate' | 'leave' | 'remove' | 'restore' | 'category' | 'details'
+function without(list: string[], value: string) { return list.filter(v => v !== value) }
+export async function changeEvent(id: string, u: User, action: Action, options: {
+  target?: string; label?: string; details?: Details; category?: string; order?: string[]
+} = {}) {
+  const ref = event(id)
+  await runTransaction(db(), async tx => {
+    const snap = await tx.get(ref)
+    if (!snap.exists()) throw new Error('missing')
+    const e = asEvent(snap)
+    const target = options.target || u.uid
+    let changed: Record<string, unknown>
+    switch (action) {
+      case 'details':
+        changed = { ...options.details, ...(options.order && e.phase === 'lobby' ? { order: options.order } : {}) }
+        break
+      case 'start':
+        if (e.phase !== 'lobby' || !e.order.length) throw new Error('stale')
+        changed = { phase: 'voting', current: e.order[0], ready: [] }
+        break
+      case 'reveal':
+        if (e.current !== options.category || !canReveal(e)) throw new Error('stale')
+        changed = { phase: 'revealed', revealed: [...e.revealed, e.current] }
+        break
+      case 'advance': {
+        if (e.phase !== 'revealed' || e.current !== options.category) throw new Error('stale')
+        const next = nextCategory(e)
+        changed = next ? { phase: 'voting', current: next, ready: [], priority: without(e.priority, next) }
+          : { phase: 'finished', current: '', ready: [] }
+        break
+      }
+      case 'activate': {
+        const m = (await tx.get(member(id, u.uid))).data() as Member
+        if (e.phase === 'finished' || e.active.includes(u.uid) || missedCategories(e, m.done).length) return
+        changed = { active: [...e.active, u.uid] }
+        if (e.phase === 'voting' && m.done.includes(e.current)) changed.ready = [...new Set([...e.ready, u.uid])]
+        break
+      }
+      case 'leave':
+        changed = { active: without(e.active, u.uid), ready: without(e.ready, u.uid) }
+        break
+      case 'remove':
+        changed = { members: without(e.members, target), active: without(e.active, target),
+          ready: without(e.ready, target), blocked: [...new Set([...e.blocked, target])] }
+        break
+      case 'restore':
+        changed = { blocked: without(e.blocked, target) }
+        if (e.members.length < 20) changed.members = [...e.members, target]
+        else throw new Error('capacity')
+        break
+      case 'category': {
+        if (Object.keys(e.labels).length >= 10) throw new Error('capacity')
+        const cid = crypto.randomUUID()
+        changed = { order: [...e.order, cid], labels: { ...e.labels, [cid]: options.label },
+          priority: e.phase === 'voting' || e.phase === 'revealed'
+            ? [...e.priority, cid] : e.priority }
+        break
+      }
+    }
+    tx.update(ref, { ...changed, ...(action === 'activate' || action === 'leave' ? {} : { updatedAt: serverTimestamp() }) })
+  })
+}
+
+export async function saveVote(id: string, cid: string, u: User, score: number) {
+  if (!validScore(score)) throw new Error('score')
+  const ref = event(id)
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const [eSnap, mSnap] = await Promise.all([getDocFromServer(ref), getDocFromServer(member(id, u.uid))])
+    const e = asEvent(eSnap)
+    const m = mSnap.data() as Member
+    const current = e.phase === 'voting' && e.current === cid && e.active.includes(u.uid)
+    if (!current && !e.revealed.includes(cid) && e.phase !== 'finished') throw new Error('stale')
+    const batch = writeBatch(db())
+    batch.set(vote(id, cid, u.uid), { score })
+    if (!m.done.includes(cid)) batch.update(mSnap.ref, { done: arrayUnion(cid), last: cid })
+    if (current && !e.ready.includes(u.uid)) batch.update(ref, { ready: arrayUnion(u.uid) })
+    if (e.phase === 'finished' && !e.revealed.includes(cid) && !e.scored.includes(cid)) {
+      batch.update(ref, { scored: arrayUnion(cid) })
+    }
+    try { await batch.commit(); return }
+    catch (error) {
+      // A tab or another participant can commit between the read and this write.
+      if (attempt === 2 || (error as { code?: string }).code !== 'permission-denied') throw error
+    }
+  }
+}
+
+export async function saveComment(id: string, uid: string, text: string) {
+  const ref = note(id, uid)
+  await runTransaction(db(), async tx => {
+    const snap = await tx.get(ref)
+    if (snap.exists()) {
+      if (snap.data().text !== text) tx.update(ref, { text, updatedAt: serverTimestamp() })
+    }
+    else tx.set(ref, { text, createdAt: serverTimestamp(), updatedAt: serverTimestamp() })
+  })
+}
+
+export function watchHistory(uid: string, size: number, callback: (events: EventData[], more: boolean) => void, fail: (e: Error) => void) {
+  const q = query(collection(db(), 'events'), where('members', 'array-contains', uid),
+    orderBy('updatedAt', 'desc'), limit(size + 1))
+  return onSnapshot(q, { includeMetadataChanges: true }, s => {
+    if (!s.metadata.fromCache && !s.metadata.hasPendingWrites) callback(s.docs.slice(0, size).map(asEvent), s.size > size)
+  }, fail)
+}
+export const watchEvent = (id: string, callback: (e: EventData) => void, fail: (e: Error) => void) =>
+  onSnapshot(event(id), { includeMetadataChanges: true }, s => {
+    if (s.metadata.fromCache || s.metadata.hasPendingWrites) return
+    if (s.exists()) callback(asEvent(s))
+    else fail(new Error('missing'))
+  }, fail)
+export const watchPeople = (id: string, callback: (people: Record<string, Member>) => void) =>
+  onSnapshot(collection(event(id), 'people'), s => callback(Object.fromEntries(s.docs.map(d => [d.id, d.data() as Member]))), noop)
+export const watchVotes = (id: string, cid: string, uid: string, group: boolean, callback: (votes: Vote[]) => void) =>
+  group ? onSnapshot(collection(event(id), 'categories', cid, 'votes'),
+    s => callback(s.docs.map(d => ({ uid: d.id, score: d.data().score }))), noop)
+    : onSnapshot(vote(id, cid, uid), s => callback(s.exists() ? [{ uid, score: s.data().score }] : []), noop)
+export const watchComments = (id: string, callback: (notes: Note[]) => void) =>
+  onSnapshot(collection(event(id), 'comments'), s => callback(s.docs.map(d => ({ ...d.data(), uid: d.id }) as Note)), noop)

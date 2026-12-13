@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { average, overall, canReveal, nextCategory, missedCategories, characterCount, safeLink, validScore } from '../src/domain.ts'
+import { average, overall, canReveal, nextCategory, missedCategories, eventRating, characterCount, safeLink, validScore } from '../src/domain.ts'
 test('equal category weights include zero and omit unrated categories', () => {
   const atmosphere = [{score: 8}, {score: 10}]
   assert.equal(overall([atmosphere, [{score: 4}], []]), 6.5)
@@ -27,4 +27,11 @@ test('links, scores and comment character counts', () => {
   assert.equal(validScore(0), true)
   assert.equal(validScore(10), true)
   assert.equal(validScore(10.1), false)
+})
+test('removed and skipped categories are excluded from scores and catch-up', () => {
+  const e = { phase: 'finished', order: ['a', 'b'], priority: [], revealed: ['a', 'b', 'c'], scored: [], skipped: ['b'] }
+  const votes = { a: [{score: 4}], b: [{score: 10}], c: [{score: 10}] }
+  assert.equal(eventRating(e, votes, ['a']), 4)
+  assert.deepEqual(missedCategories(e, []), ['a'])
+  assert.equal(nextCategory({ ...e, current: 'a', revealed: [] }), undefined)
 })

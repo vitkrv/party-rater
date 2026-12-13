@@ -5,7 +5,7 @@ export type EventData = Details & {
   id: string; host: string; members: string[]; active: string[]; blocked: string[];
   phase: 'lobby' | 'voting' | 'revealed' | 'finished'; current: string;
   order: string[]; revealed: string[]; priority: string[]; labels: Record<string, string>;
-  ready: string[]; scored: string[]; deleting?: boolean; createdAt?: { toDate(): Date }; updatedAt?: { toDate(): Date }
+  ready: string[]; scored: string[]; skipped?: string[]; deleting?: boolean; createdAt?: { toDate(): Date }; updatedAt?: { toDate(): Date }
 }
 export type Member = { name: string; done: string[] }
 export type Vote = { uid: string; score: number }
@@ -15,15 +15,26 @@ export const average = (scores: number[]) => scores.length ? scores.reduce((a, b
 export const overall = (categories: Vote[][]) =>
   average(categories.map(v => average(v.map(x => x.score))).filter((v): v is number => v !== null))
 export const ratedCategories = (e: EventData) => [...new Set([...e.revealed, ...e.scored])]
+  .filter(cid => e.order.includes(cid) && !e.skipped?.includes(cid))
 export function eventRating(e: EventData, votes: Record<string, Vote[]>, readable: string[]) {
   const categories = ratedCategories(e)
   if (e.phase !== 'finished' || !categories.every(cid => readable.includes(cid) && Object.hasOwn(votes, cid))) return null
   return overall(categories.map(cid => votes[cid]))
 }
 export const nextCategory = (e: EventData) =>
-  [...e.priority, ...e.order].find(id => id !== e.current && !e.revealed.includes(id))
+  [...e.priority, ...e.order].find(id => id !== e.current && !e.revealed.includes(id) && !e.skipped?.includes(id))
 export const missedCategories = (e: EventData, done: string[]) =>
-  (e.phase === 'finished' ? e.order : e.revealed).filter(id => !done.includes(id))
+  (e.phase === 'finished' ? e.order : e.revealed).filter(id => !done.includes(id) && !e.skipped?.includes(id))
+
+export function advanceAssessment(e: EventData) {
+  const next = nextCategory(e)
+  return {
+    phase: next ? 'voting' : 'finished',
+    current: next ?? '',
+    ready: [],
+    priority: next ? e.priority.filter(cid => cid !== next) : [],
+  }
+}
 export const canReveal = (e: EventData) =>
   e.phase === 'voting' && e.active.length > 0 && e.active.every(uid => e.ready.includes(uid))
 export const validScore = (score: number) => Number.isInteger(score) && score >= 0 && score <= 10

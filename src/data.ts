@@ -5,7 +5,7 @@ import {
   onSnapshot, orderBy, query, runTransaction, serverTimestamp, setDoc, updateDoc, where, writeBatch,
   type DocumentSnapshot, type Firestore,
 } from 'firebase/firestore'
-import { average, canReveal, defaults, missedCategories, nextCategory, ratedCategories, validScore, type Details, type EventData, type Member, type Note, type Vote } from './domain'
+import { advanceAssessment, average, canReveal, defaults, missedCategories, ratedCategories, validScore, type Details, type EventData, type Member, type Note, type Vote } from './domain'
 import { resolveTheme, type ThemeId } from './themes'
 
 export const demo = import.meta.env.VITE_USE_EMULATORS === 'true'
@@ -130,7 +130,7 @@ export async function deleteEvent(id: string, user: User) {
   const children = [invite(id)]
   for (const uid of participants) {
     children.push(member(id, uid), note(id, uid), doc(ref, 'proofs', uid))
-    for (const cid of e.order) children.push(vote(id, cid, uid))
+    for (const cid of new Set([...e.order, ...defaults])) children.push(vote(id, cid, uid))
   }
   // Keep the parent until its children are gone. Retrying a partial cleanup is safe.
   for (let offset = 0; offset < children.length; offset += 150) {
@@ -161,7 +161,7 @@ export async function copyInvite(id: string) {
   return location.origin + '/join/' + id + '#' + snap.data()?.token
 }
 
-type Action = 'start' | 'reveal' | 'advance' | 'activate' | 'leave' | 'remove' | 'restore' | 'category' | 'details'
+type Action = 'start' | 'reveal' | 'advance' | 'activate' | 'leave' | 'remove' | 'restore' | 'category' | 'details' | 'skipCategory' | 'removeCategory'
 function without(list: string[], value: string) { return list.filter(v => v !== value) }
 export async function changeEvent(id: string, u: User, action: Action, options: {
   target?: string; label?: string; details?: Details; category?: string; order?: string[]
@@ -187,9 +187,23 @@ export async function changeEvent(id: string, u: User, action: Action, options: 
         break
       case 'advance': {
         if (e.phase !== 'revealed' || e.current !== options.category) throw new Error('stale')
-        const next = nextCategory(e)
-        changed = next ? { phase: 'voting', current: next, ready: [], priority: without(e.priority, next) }
-          : { phase: 'finished', current: '', ready: [] }
+        changed = advanceAssessment(e)
+        break
+      }
+      case 'skipCategory': {
+        const cid = options.category
+        if (!cid || e.current !== cid || (e.phase !== 'voting' && e.phase !== 'revealed')) throw new Error('stale')
+        const edited = { ...e, skipped: [...(e.skipped ?? []), cid], revealed: without(e.revealed, cid) }
+        changed = { skipped: edited.skipped, revealed: edited.revealed, ...advanceAssessment(edited) }
+        break
+      }
+      case 'removeCategory': {
+        const cid = options.category
+        if (!cid || !defaults.some(value => value === cid) || !e.order.includes(cid)) throw new Error('category')
+        const edited = { ...e, order: without(e.order, cid), revealed: without(e.revealed, cid), scored: without(e.scored, cid) }
+        changed = { order: edited.order, revealed: edited.revealed, scored: edited.scored }
+        if (e.skipped?.includes(cid)) changed.skipped = without(e.skipped, cid)
+        if (e.current === cid) Object.assign(changed, advanceAssessment(edited))
         break
       }
       case 'activate': {
@@ -232,7 +246,8 @@ export async function saveVote(id: string, cid: string, u: User, score: number) 
     const e = asEvent(eSnap)
     const m = mSnap.data() as Member
     const current = e.phase === 'voting' && e.current === cid && e.active.includes(u.uid)
-    if (!current && !e.revealed.includes(cid) && e.phase !== 'finished') throw new Error('stale')
+    if (!e.order.includes(cid) || e.skipped?.includes(cid) ||
+      (!current && !e.revealed.includes(cid) && e.phase !== 'finished')) throw new Error('stale')
     const batch = writeBatch(db())
     batch.set(vote(id, cid, u.uid), { score })
     if (!m.done.includes(cid)) batch.update(mSnap.ref, { done: arrayUnion(cid), last: cid })

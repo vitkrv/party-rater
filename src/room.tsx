@@ -1,12 +1,13 @@
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import type { User } from 'firebase/auth'
 import { changeEvent, copyInvite, deleteEvent, saveComment, saveVote, watchComments, watchEvent, watchPeople, watchVotes } from './data'
-import { dateOf, forgetEvent, read, save, type SavedEvent } from './cache'
-import { average, canReveal, characterCount, eventRating, missedCategories, nextCategory,
+import { dateOf, forget, forgetEvent, read, save, type SavedEvent } from './cache'
+import { average, canReveal, characterCount, defaults, eventRating, missedCategories, nextCategory, ratedCategories,
   type EventData, type Member, type Note, type Vote } from './domain'
 import { formatScore, localized, type Key, type Lang, type Translate } from './i18n'
 import { Card, DetailsForm } from './controls'
 import { Icon } from './icons'
+import { PrizeConfetti } from './PrizeConfetti'
 
 const categoryName = (e: EventData, id: string, t: Translate) => e.labels[id] ?? localized(id, t)
 const SCORE_SAVE_DELAY_MS = 1500
@@ -83,6 +84,9 @@ function LiveRoom({ id, event: e, user, t, lang, assessmentOpen, onAssessmentCha
   const [people, setPeople] = useState<Record<string, Member>>()
   const [votes, setVotes] = useState<Record<string, Vote[]>>({})
   const [groupVotes, setGroupVotes] = useState<Record<string, Vote[]>>({})
+  const [celebration, setCelebration] = useState<string>()
+  const finishCelebration = useCallback(() => setCelebration(undefined), [])
+  const checkedReveals = useRef(new Set<string>())
   const [notes, setNotes] = useState<Note[]>()
   const [error, setError] = useState<Key>()
   const [busy, setBusy] = useState(false)
@@ -95,6 +99,10 @@ function LiveRoom({ id, event: e, user, t, lang, assessmentOpen, onAssessmentCha
   const [categoryError, setCategoryError] = useState(false)
   const categoryDialog = useRef<HTMLDialogElement>(null)
   const categoryInput = useRef<HTMLInputElement>(null)
+  const categoryChangeDialog = useRef<HTMLDialogElement>(null)
+  const cancelCategoryChange = useRef<HTMLButtonElement>(null)
+  const [categoryChange, setCategoryChange] = useState<{ mode: 'skipCategory' | 'removeCategory'; id: string }>()
+  const [categoryChangeError, setCategoryChangeError] = useState(false)
   const [invite, setInvite] = useState('')
   const [copied, setCopied] = useState(false)
   const host = e.host === user.uid
@@ -102,11 +110,12 @@ function LiveRoom({ id, event: e, user, t, lang, assessmentOpen, onAssessmentCha
   const done = people?.[user.uid]?.done
   const missed = done ? missedCategories(e, done) : []
   const next = nextCategory(e)
-  const eligible = e.phase === 'finished' ? e.order : e.revealed
+  const eligible = (e.phase === 'finished' ? e.order : e.revealed).filter(cid => !e.skipped?.includes(cid))
   const readable = eligible.filter(cid => done?.includes(cid))
   const score = eventRating(e, groupVotes, readable)
   const live = isLive(e)
   const inAssessment = live && assessmentOpen
+  const revealedVotes = e.phase === 'revealed' && readable.includes(e.current) ? groupVotes[e.current] : undefined
   const selected = !inAssessment && selectedCategory && eligible.includes(selectedCategory) ? selectedCategory : undefined
   const catchingUp = !active && e.phase !== 'finished' && e.phase !== 'lobby' && missed.length > 0
   const category = inAssessment
@@ -118,6 +127,17 @@ function LiveRoom({ id, event: e, user, t, lang, assessmentOpen, onAssessmentCha
   useEffect(() => {
     if (inAssessment) window.scrollTo(0, 0)
   }, [inAssessment, e.current])
+  useEffect(() => {
+    if (!inAssessment) {
+      setCelebration(undefined)
+      return
+    }
+    if (catchingUp || !revealedVotes?.length || checkedReveals.current.has(e.current)) return
+    // Only consider the first complete set of revealed scores for this round.
+    if (!e.active.every(uid => revealedVotes.some(vote => vote.uid === uid))) return
+    checkedReveals.current.add(e.current)
+    if (revealedVotes.every(vote => vote.score === revealedVotes[0].score)) setCelebration(e.current)
+  }, [inAssessment, catchingUp, revealedVotes, e.current, e.active])
   useEffect(() => watchPeople(id, setPeople), [id])
   useEffect(() => {
     if (!showComments) return
@@ -137,10 +157,12 @@ function LiveRoom({ id, event: e, user, t, lang, assessmentOpen, onAssessmentCha
   }, [id, user.uid, listenIds, groupIds])
   useEffect(() => {
     const previous = read<SavedEvent>(user.uid, cacheKey)
-    const savedVotes = { ...previous?.votes }
+    const savedVotes = Object.fromEntries(Object.entries(previous?.votes ?? {})
+      .filter(([cid]) => e.order.includes(cid) && !e.skipped?.includes(cid)))
     for (const cid of readable) if (groupVotes[cid]) savedVotes[cid] = groupVotes[cid]
     save(user.uid, cacheKey, { event: e, people: people ?? previous?.people, votes: savedVotes, comments: notes ?? previous?.comments })
     if (score !== null) save(user.uid, 'score:' + id, score)
+    else if (e.phase === 'finished' && !ratedCategories(e).length) forget(user.uid, 'score:' + id)
   }, [e, people, groupVotes, notes, user.uid, id, cacheKey, groupIds, score])
 
   async function run(work: () => Promise<unknown>, failure: Key = 'failed') {
@@ -149,6 +171,38 @@ function LiveRoom({ id, event: e, user, t, lang, assessmentOpen, onAssessmentCha
   }
   const action = (...args: Parameters<typeof changeEvent> extends [string, User, ...infer A] ? A : never) =>
     run(() => changeEvent(id, user, ...args), args[0] === 'restore' ? 'restoreError' : 'failed')
+  function askAboutCategory(mode: 'skipCategory' | 'removeCategory', id: string) {
+    setCategoryChange({ mode, id })
+    setCategoryChangeError(false)
+    categoryChangeDialog.current?.showModal()
+    cancelCategoryChange.current?.focus()
+  }
+  const categoryChangeModal = host && <dialog className="confirmation-dialog" ref={categoryChangeDialog}
+    aria-labelledby="change-category-title" aria-describedby="change-category-description"
+    onClose={() => setCategoryChange(undefined)}>
+    {categoryChange && <div className="stack">
+      <h2 id="change-category-title">{t(categoryChange.mode)}</h2>
+      <strong>{categoryName(e, categoryChange.id, t)}</strong>
+      <p id="change-category-description">{t(categoryChange.mode === 'skipCategory' ? 'confirmSkipCategory' : 'confirmRemoveCategory')}</p>
+      {categoryChangeError && <p role="alert">{t('failed')}</p>}
+      <div className="actions confirmation-actions">
+        <button type="button" ref={cancelCategoryChange} autoFocus disabled={busy}
+          onClick={() => categoryChangeDialog.current?.close()}>{t('cancel')}</button>
+        <button type="button" className="danger" disabled={busy} onClick={async () => {
+          setBusy(true)
+          setCategoryChangeError(false)
+          try {
+            await changeEvent(id, user, categoryChange.mode, { category: categoryChange.id })
+            categoryChangeDialog.current?.close()
+            setCategoryChange(undefined)
+          } catch { setCategoryChangeError(true) }
+          finally { setBusy(false) }
+        }}>{t(categoryChange.mode)}</button>
+      </div>
+    </div>}
+  </dialog>
+  const skipCategory = host && <button className="assessment-skip" aria-haspopup="dialog" aria-label={t('skipCategory')} disabled={busy || addingCategory}
+    onClick={() => askAboutCategory('skipCategory', e.current)}>{t('skipShort')}</button>
   const canAddCategory = host && Object.keys(e.labels).length < 10
   const addCategory = canAddCategory && <button aria-haspopup="dialog" disabled={busy || addingCategory} onClick={() => {
     setCustom('')
@@ -196,21 +250,29 @@ function LiveRoom({ id, event: e, user, t, lang, assessmentOpen, onAssessmentCha
         <p className="muted" role="status">{e.active.filter(uid => e.ready.includes(uid)).length}/{e.active.length} {t('voted')}</p>
         <progress max={e.active.length} value={e.active.filter(uid => e.ready.includes(uid)).length} aria-label={t('voted')}/>
         {host ? <div className="assessment-actions">
+          {skipCategory}
           {addCategory}
           <button className="primary" disabled={!canReveal(e) || busy || saving || addingCategory}
             onClick={() => void action('reveal', { category })}>{t('reveal')}</button>
         </div>
           : done?.includes(category) && <p>{t('wait')}</p>}
       </> : null}/>}
-    {inAssessment && e.phase === 'revealed' && !catchingUp && <Card className="assessment-results">
+    {inAssessment && e.phase === 'revealed' && !catchingUp && <section className="assessment-results">
       <h2>{categoryName(e, e.current, t)}</h2>
-      {readable.includes(e.current) && <VoteList votes={groupVotes[e.current] ?? []} people={people} lang={lang} t={t}/>}
+      {revealedVotes?.length ? <ul className="assessment-scorecards">
+          {revealedVotes.map(vote => <li className="card assessment-scorecard" key={vote.uid}>
+            <span>{people?.[vote.uid]?.name ?? '…'}</span>
+            <strong>{vote.score}</strong>
+          </li>)}
+        </ul> : readable.includes(e.current) ? <p role="status">{t('loading')}</p> : null}
+      {celebration === e.current && <PrizeConfetti key={e.current} onFinish={finishCelebration}/>}
       {host ? <div className="assessment-actions">
+        {skipCategory}
         {addCategory}
         <button className="primary" disabled={busy || addingCategory} onClick={() => void action('advance', { category: e.current })}>
           {t(next ? 'next' : 'finish')}</button>
       </div> : <p className="muted">{t('revealed')}</p>}
-    </Card>}
+    </section>}
   </>
   if (inAssessment) return <section className="live-assessment" aria-label={t('voting')}>
       <div className="row live-heading"><h1>{e.name}</h1>
@@ -220,6 +282,7 @@ function LiveRoom({ id, event: e, user, t, lang, assessmentOpen, onAssessmentCha
       {error && <p className="notice" role="alert">{t(error)}</p>}
       {rating}
       {addCategoryDialog}
+      {categoryChangeModal}
     </section>
   return <>
     <Card className="event-head">
@@ -238,6 +301,15 @@ function LiveRoom({ id, event: e, user, t, lang, assessmentOpen, onAssessmentCha
       {invite && <input aria-label={t('invite')} readOnly value={invite} onFocus={ev => ev.target.select()}/>}
       {editing && <DetailsForm t={t} disabled={busy} existing={e} onCancel={() => setEditing(false)}
         onSave={async (details, order) => { await changeEvent(id, user, 'details', { details, order }); setEditing(false) }}/>}
+      {editing && host && e.phase !== 'lobby' && defaults.some(cid => e.order.includes(cid)) && <div className="stack">
+        <h2>{t('defaultCategories')}</h2>
+        <ul className="clean">{defaults.filter(cid => e.order.includes(cid)).map(cid => <li className="row" key={cid}>
+          <span>{categoryName(e, cid, t)}</span>
+          <button type="button" className="danger" disabled={busy} aria-haspopup="dialog"
+            aria-label={t('removeCategory') + ' ' + categoryName(e, cid, t)}
+            onClick={() => askAboutCategory('removeCategory', cid)}>{t('removeCategory')}</button>
+        </li>)}</ul>
+      </div>}
     </Card>
     {live && <button className="primary open-assessment-dock" onClick={() => onAssessmentChange(true)}>
       {t('openAssessment')}
@@ -250,7 +322,7 @@ function LiveRoom({ id, event: e, user, t, lang, assessmentOpen, onAssessmentCha
       {host && <button className="primary" disabled={busy || !e.order.length} onClick={() => void action('start')}>{t('start')}</button>}
     </Card>}
     {rating}
-    {eligible.length > 0 && <Results e={e} votes={groupVotes} people={people} t={t} lang={lang}
+    {(eligible.length > 0 || !!e.skipped?.length) && <Results e={e} votes={groupVotes} people={people} t={t} lang={lang}
       readable={readable} score={score}
       select={cid => setSelectedCategory(cid)} canSelect={cid => !catchingUp || readable.includes(cid)}/>}
     <Card>
@@ -271,6 +343,7 @@ function LiveRoom({ id, event: e, user, t, lang, assessmentOpen, onAssessmentCha
       {showComments && (notes ? <Comments notes={notes} people={people} t={t} lang={lang} uid={user.uid} busy={busy}
         onSave={text => run(() => saveComment(id, user.uid, text))}/> : <p role="status">{t('loading')}</p>)}
     </Card>
+    {categoryChangeModal}
   </>
 }
 
@@ -376,10 +449,12 @@ function Results({ e, votes, people, t, lang, readable, score, select, canSelect
   e: EventData; votes: Record<string, Vote[]>; people?: Record<string, Member>; t: Translate; lang: Lang; readable: string[];
   score: number | null; select?: (cid: string) => void; canSelect?: (cid: string) => boolean
 }) {
-  const categories = e.phase === 'finished' ? e.order : e.revealed
+  const categories = e.phase === 'finished' ? e.order : e.order.filter(cid => e.revealed.includes(cid) || e.skipped?.includes(cid))
   return <Card><h2>{t('results')}</h2>
     {score !== null && <p className="total">{t('overall')} <strong>{formatScore(score, lang)}</strong></p>}
-    {categories.map(cid => <details key={cid}><summary><span>{categoryName(e, cid, t)}</span>
+    {categories.map(cid => e.skipped?.includes(cid) ? <div className="row skipped-category" key={cid}>
+      <span>{categoryName(e, cid, t)}</span><span className="muted">{t('skippedCategory')}</span>
+    </div> : <details key={cid}><summary><span>{categoryName(e, cid, t)}</span>
       <span>{readable.includes(cid) ? formatScore(average((votes[cid] ?? []).map(v => v.score)), lang) : '—'}</span>
     </summary>{readable.includes(cid) ? <VoteList votes={votes[cid] ?? []} people={people} t={t} lang={lang}/> : <p>{t('pending')}</p>}
       {select && canSelect?.(cid) && <button onClick={() => { select(cid); window.scrollTo({ top: 0 }) }}>{t('editScore')}</button>}

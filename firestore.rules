@@ -88,19 +88,41 @@ service cloud.firestore {
         && next.labels[cid] is string && next.labels[cid].size() > 0 && next.labels[cid].size() <= 60
         && next.priority == (old.phase in ['voting','revealed'] ? old.priority.concat([cid]) : old.priority);
     }
+    function advanceRound(old, next) {
+      let remaining = next.order.removeAll(next.revealed).removeAll(next.get('skipped', []));
+      return next.ready == [] && ((remaining.size() == 0 && next.phase == 'finished'
+        && next.current == '' && next.priority == [])
+        || (remaining.size() > 0 && next.phase == 'voting'
+          && next.current == (old.priority.size() > 0 ? old.priority[0] : remaining[0])
+          && next.priority == old.priority.removeAll([next.current])));
+    }
+    function skipCategory(old, next, fields) {
+      return old.phase in ['voting', 'revealed']
+        && fields.hasOnly(['skipped','revealed','phase','current','ready','priority','updatedAt'])
+        && next.skipped == old.get('skipped', []).concat([old.current])
+        && next.revealed == old.revealed.removeAll([old.current])
+        && advanceRound(old, next);
+    }
+    function removeDefaultCategory(old, next, fields) {
+      let removed = old.order.removeAll(next.order);
+      return fields.hasOnly(['order','revealed','scored','skipped','phase','current','ready','priority','updatedAt'])
+        && removed.size() == 1 && removed.hasOnly(defaults())
+        && next.order == old.order.removeAll(removed)
+        && next.revealed == old.revealed.removeAll(removed)
+        && next.scored == old.scored.removeAll(removed)
+        && next.get('skipped', []) == old.get('skipped', []).removeAll(removed)
+        && (old.current in removed ? advanceRound(old, next)
+          : next.current == old.current && next.phase == old.phase
+            && next.priority == old.priority && next.ready == old.ready);
+    }
     function transition(old, next, fields) {
-      let remaining = old.order.removeAll(old.revealed);
       return (old.phase == 'lobby' && old.order.size() > 0 && fields.hasOnly(['phase','current','updatedAt'])
           && next.phase == 'voting' && next.current == old.order[0])
         || (old.phase == 'voting' && fields.hasOnly(['phase','revealed','updatedAt'])
           && next.phase == 'revealed' && old.active.size() > 0 && old.ready.hasAll(old.active)
           && next.revealed == old.revealed.concat([old.current]))
         || (old.phase == 'revealed' && fields.hasOnly(['phase','current','ready','priority','updatedAt'])
-          && next.ready == [] && ((remaining.size() == 0 && next.phase == 'finished'
-            && next.current == '' && next.priority == [])
-          || (remaining.size() > 0 && next.phase == 'voting'
-            && next.current == (old.priority.size() > 0 ? old.priority[0] : remaining[0])
-            && next.priority == old.priority.removeAll([next.current]))));
+          && advanceRound(old, next));
     }
     function validEventUpdate(id) {
       let old = resource.data;
@@ -111,6 +133,9 @@ service cloud.firestore {
         : fields.hasAny(['updatedAt']) ? (host(old) && next.updatedAt == request.time
           && (fields.hasAny(['blocked']) ? (next.blocked.size() > old.blocked.size()
               ? remove(old, next, fields) : restore(id, old, next, fields))
+            : fields.hasAny(['order']) && old.phase != 'lobby' && next.order.size() < old.order.size()
+              ? removeDefaultCategory(old, next, fields)
+            : fields.hasAny(['skipped']) ? skipCategory(old, next, fields)
             : fields.hasAny(['phase']) ? transition(old, next, fields)
             : fields.hasAny(['labels']) ? category(old, next, fields)
             : metadata(old, next, fields)))
@@ -122,17 +147,18 @@ service cloud.firestore {
     function firstIndependentVote(id, old, next, fields) {
       let cid = next.scored[next.scored.size()-1];
       return allowed(old) && old.phase == 'finished' && fields.hasOnly(['scored'])
-        && cid in old.order && !(cid in old.scored) && !(cid in old.revealed)
+        && cid in old.order && !(cid in old.scored) && !(cid in old.revealed) && !(cid in old.get('skipped', []))
         && next.scored == old.scored.concat([cid]) && existsAfter(votePath(id, cid, me()));
     }
     function mayVote(e, cid) {
-      return allowed(e) && cid in e.order && (e.phase == 'finished' || cid in e.revealed
+      return allowed(e) && cid in e.order && !(cid in e.get('skipped', [])) && (e.phase == 'finished' || cid in e.revealed
         || (e.phase == 'voting' && e.current == cid && me() in e.active));
     }
     function validVote(id, cid, uid) {
       let data = request.resource.data;
       let next = getAfter(eventPath(id)).data;
       return signed() && me() == uid && mayVote(eventData(id), cid) && allowed(next)
+        && cid in next.order && !(cid in next.get('skipped', []))
         && data.keys().hasOnly(['score']) && data.score is int && data.score >= 0 && data.score <= 10
         && cid in getAfter(personPath(id, uid)).data.done
         && (next.phase != 'finished' || cid in next.revealed || cid in next.scored)
@@ -177,13 +203,14 @@ service cloud.firestore {
         allow delete: if deletingHost(eventData(id));
       }
       match /categories/{cid}/votes/{uid} {
+        function voteVisible(e) { return allowed(e) && cid in e.order && !(cid in e.get('skipped', [])); }
         function groupRead() {
           let e = eventData(id);
           return (cid in e.revealed || (e.phase == 'finished' && cid in e.order))
             && cid in get(personPath(id, me())).data.done;
         }
-        allow get: if allowed(eventData(id)) && (me() == uid || groupRead());
-        allow list: if allowed(eventData(id)) && groupRead();
+        allow get: if voteVisible(eventData(id)) && (me() == uid || groupRead());
+        allow list: if voteVisible(eventData(id)) && groupRead();
         allow create, update: if validVote(id, cid, uid);
         allow delete: if deletingHost(eventData(id));
       }

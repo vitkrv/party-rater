@@ -56,6 +56,40 @@ async function rate(uid, score, active = true) {
   return batch.commit()
 }
 
+test('only the host can skip the current category and its existing votes become unavailable', async () => {
+  const host = db('host')
+  await assertSucceeds(updateDoc(event(host), { order: [category, 'enjoyment', 'food'], updatedAt: serverTimestamp() }))
+  await assertSucceeds(join('friend'))
+  await start()
+  await assertSucceeds(rate('host', 10))
+  const skip = { skipped: [category], current: 'enjoyment', ready: [], updatedAt: serverTimestamp() }
+  await assertFails(updateDoc(event(db('friend')), skip))
+  await assertFails(updateDoc(event(host), { ...skip, current: 'food' }))
+  await assertSucceeds(updateDoc(event(host), skip))
+  await assertFails(getDoc(vote(host, 'host')))
+  await assertFails(setDoc(vote(host, 'host'), { score: 0 }))
+  await assertSucceeds(updateDoc(event(host), { order: [category, 'food'], current: 'food', updatedAt: serverTimestamp() }))
+})
+
+test('the host can remove a scored predefined category but cannot remove a custom category', async () => {
+  const host = db('host')
+  const custom = 'a0000000-0000-4000-8000-000000000000'
+  await assertSucceeds(join('friend'))
+  await start()
+  await assertSucceeds(rate('host', 6))
+  await assertSucceeds(reveal())
+  await assertSucceeds(updateDoc(event(host), { phase: 'finished', current: '', ready: [], updatedAt: serverTimestamp() }))
+  await assertSucceeds(updateDoc(event(host), {
+    order: [category, custom], labels: { [custom]: 'Custom' }, updatedAt: serverTimestamp(),
+  }))
+  await assertFails(updateDoc(event(host), { order: [category], updatedAt: serverTimestamp() }))
+  const removal = { order: [custom], revealed: [], updatedAt: serverTimestamp() }
+  await assertFails(updateDoc(event(db('friend')), removal))
+  await assertFails(updateDoc(event(host), { order: [custom], updatedAt: serverTimestamp() }))
+  await assertSucceeds(updateDoc(event(host), removal))
+  await assertFails(getDoc(vote(host, 'host')))
+})
+
 test('theme preferences are private and accept only supported themes', async () => {
   const preference = d => doc(d, 'preferences', 'host')
   const host = db('host')

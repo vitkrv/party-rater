@@ -71,7 +71,7 @@ test('only the host can skip the current category and its existing votes become 
   await assertSucceeds(updateDoc(event(host), { order: [category, 'food'], current: 'food', updatedAt: serverTimestamp() }))
 })
 
-test('the host can remove a scored predefined category but cannot remove a custom category', async () => {
+test('only hosts can remove categories, retiring custom IDs and preserving unrelated data', async () => {
   const host = db('host')
   const custom = 'a0000000-0000-4000-8000-000000000000'
   await assertSucceeds(join('friend'))
@@ -88,6 +88,12 @@ test('the host can remove a scored predefined category but cannot remove a custo
   await assertFails(updateDoc(event(host), { order: [custom], updatedAt: serverTimestamp() }))
   await assertSucceeds(updateDoc(event(host), removal))
   await assertFails(getDoc(vote(host, 'host')))
+  const retire = { order: [], labels: {}, removedCustomIds: [custom], updatedAt: serverTimestamp() }
+  await assertFails(updateDoc(event(db('friend')), retire))
+  await assertFails(updateDoc(event(host), { ...retire, removedCustomIds: [] }))
+  await assertFails(updateDoc(event(host), { ...retire, labels: { [custom]: 'Custom' } }))
+  await assertSucceeds(updateDoc(event(host), retire))
+  await assertFails(updateDoc(event(host), { order: [custom], labels: { [custom]: 'Reused' }, updatedAt: serverTimestamp() }))
 })
 
 test('theme preferences are private and accept only supported themes', async () => {
@@ -297,4 +303,23 @@ test('the first independent vote marks its category as rated without exposing it
   await assertSucceeds(batch.commit())
   const friend = db('friend')
   await assertFails(getDoc(doc(event(friend), 'categories', cid, 'votes', 'host')))
+})
+
+test('only the host can restart for all members and only on an unrated category', async () => {
+  const host = db('host')
+  await join('friend')
+  await start()
+  await rate('host', 8)
+  await reveal()
+  await updateDoc(event(host), { phase: 'finished', current: '', ready: [], updatedAt: serverTimestamp() })
+  const restart = current => ({ phase: 'voting', current, assessmentId: current,
+    active: ['host', 'friend'], updatedAt: serverTimestamp() })
+  await assertFails(updateDoc(event(host), restart(category)))
+  const cid = '00000000-0000-0000-0000-000000000098'
+  await updateDoc(event(host), { order: [category, cid], labels: { [cid]: 'Music' }, updatedAt: serverTimestamp() })
+  await assertFails(updateDoc(event(db('friend')), restart(cid)))
+  await assertFails(updateDoc(event(host), { ...restart(cid), active: ['host'] }))
+  await assertFails(updateDoc(event(host), { ...restart(cid), revealed: [] }))
+  await assertFails(updateDoc(event(host), restart(category)))
+  await assertSucceeds(updateDoc(event(host), restart(cid)))
 })

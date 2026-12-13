@@ -5,7 +5,7 @@ import {
   onSnapshot, orderBy, query, runTransaction, serverTimestamp, setDoc, updateDoc, where, writeBatch,
   type DocumentSnapshot, type Firestore,
 } from 'firebase/firestore'
-import { advanceAssessment, average, canReveal, defaults, missedCategories, ratedCategories, validScore, type Details, type EventData, type Member, type Note, type Vote } from './domain'
+import { advanceAssessment, average, canReveal, defaults, missedCategories, nextCategory, ratedCategories, validScore, type Details, type EventData, type Member, type Note, type Vote } from './domain'
 import { resolveTheme, type ThemeId } from './themes'
 
 export const demo = import.meta.env.VITE_USE_EMULATORS === 'true'
@@ -128,10 +128,11 @@ export async function deleteEvent(id: string, user: User) {
   })
   // The roster includes everyone who joined, including participants the host removed.
   const participants = new Set([...e.members, ...e.blocked])
+  const categories = new Set([...e.order, ...defaults, ...(e.removedCustomIds ?? [])])
   const children = [invite(id)]
   for (const uid of participants) {
     children.push(member(id, uid), note(id, uid), doc(ref, 'proofs', uid))
-    for (const cid of new Set([...e.order, ...defaults])) children.push(vote(id, cid, uid))
+    for (const cid of categories) children.push(vote(id, cid, uid))
   }
   // Keep the parent until its children are gone. Retrying a partial cleanup is safe.
   for (let offset = 0; offset < children.length; offset += 150) {
@@ -165,7 +166,7 @@ export async function copyInvite(id: string) {
 type Action = 'start' | 'reveal' | 'advance' | 'activate' | 'leave' | 'remove' | 'restore' | 'category' | 'details' | 'skipCategory' | 'removeCategory'
 function without(list: string[], value: string) { return list.filter(v => v !== value) }
 export async function changeEvent(id: string, u: User, action: Action, options: {
-  target?: string; label?: string; details?: Details; category?: string; order?: string[]
+  target?: string; label?: string; details?: Details; category?: string
 } = {}) {
   const ref = event(id)
   await runTransaction(db(), async tx => {
@@ -176,12 +177,15 @@ export async function changeEvent(id: string, u: User, action: Action, options: 
     let changed: Record<string, unknown>
     switch (action) {
       case 'details':
-        changed = { ...options.details, ...(options.order && e.phase === 'lobby' ? { order: options.order } : {}) }
+        changed = { ...options.details }
         break
-      case 'start':
-        if (e.phase !== 'lobby' || !e.order.length) throw new Error('stale')
-        changed = { phase: 'voting', current: e.order[0], ready: [] }
+      case 'start': {
+        const current = nextCategory(e)
+        if (!current || (e.phase !== 'lobby' && e.phase !== 'finished')) throw new Error('stale')
+        changed = { phase: 'voting', current, ready: [] }
+        if (e.phase === 'finished') Object.assign(changed, { active: e.members, assessmentId: current })
         break
+      }
       case 'reveal':
         if (e.current !== options.category || !canReveal(e)) throw new Error('stale')
         changed = { phase: 'revealed', revealed: [...e.revealed, e.current] }
@@ -200,9 +204,15 @@ export async function changeEvent(id: string, u: User, action: Action, options: 
       }
       case 'removeCategory': {
         const cid = options.category
-        if (!cid || !defaults.some(value => value === cid) || !e.order.includes(cid)) throw new Error('category')
+        if (!cid || !e.order.includes(cid) || (e.phase !== 'finished' && !e.revealed.includes(cid))) throw new Error('category')
         const edited = { ...e, order: without(e.order, cid), revealed: without(e.revealed, cid), scored: without(e.scored, cid) }
         changed = { order: edited.order, revealed: edited.revealed, scored: edited.scored }
+        if (Object.hasOwn(e.labels, cid)) {
+          const labels = { ...e.labels }
+          delete labels[cid]
+          changed.labels = labels
+          changed.removedCustomIds = [...(e.removedCustomIds ?? []), cid]
+        }
         if (e.skipped?.includes(cid)) changed.skipped = without(e.skipped, cid)
         if (e.current === cid) Object.assign(changed, advanceAssessment(edited))
         break

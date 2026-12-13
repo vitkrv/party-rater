@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { defineConfig } from 'vite'
 export default defineConfig({
   build: {
@@ -14,7 +16,8 @@ export default defineConfig({
     name: 'offline-shell',
     generateBundle(_options, bundle) {
       const files = Object.keys(bundle).map(name => '/' + name)
-      const version = files.join('|')
+      const logoHash = createHash('sha256').update(readFileSync('public/mark.svg')).digest('hex')
+      const version = [...files, logoHash].join('|')
       this.emitFile({type: 'asset', fileName: 'sw.js', source: `
 const cacheName = 'party-rater:' + ${JSON.stringify(version)};
 const assets = ${JSON.stringify([...new Set(['/index.html', '/manifest.webmanifest', '/mark.svg', '/icon-192.png', '/icon-512.png', ...files])])};

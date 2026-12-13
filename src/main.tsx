@@ -1,19 +1,41 @@
-import { StrictMode, useEffect, useState, type ReactNode } from 'react'
+import { StrictMode, useEffect, useLayoutEffect, useState, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { getRedirectResult, onAuthStateChanged, signOut, type User } from 'firebase/auth'
 import { auth, createEvent, fetchEventRating, joinEvent, login, saveDisplayName, saveTheme, usesPopupLogin,
   validateCachedAccess, watchHistory, watchPreferences, type Preferences } from './data'
 import { type EventData } from './domain'
-import { dateOf, forget, forgetEvent, read, save, savedEventIds, setTrusted, trusted } from './cache'
-import { formatScore, localized, translator, type Key, type Lang, type Translate } from './i18n'
+import { forget, forgetEvent, read, save, savedEventIds, setTrusted, trusted } from './cache'
+import { formatEventScore, localized, translator, type Key, type Lang, type Translate } from './i18n'
 import { EventRoom } from './room'
-import { Card, DetailsForm } from './controls'
+import { Card, DetailsForm, EventDate } from './controls'
 import { Icon } from './icons'
+import { Logo, updateFavicon } from './Logo'
 import { defaultTheme, resolveTheme, themeOptions, type ThemeId } from './themes'
-import './styles.css'
 
 const validId = /^[A-Za-z0-9]{20}$/
 const isOnline = () => navigator.onLine
+
+function useVisualViewport() {
+  useLayoutEffect(() => {
+    const viewport = window.visualViewport
+    if (!viewport) return
+    const style = document.documentElement.style
+    // Mobile keyboards can shrink and pan the visible area without resizing the page.
+    const update = () => {
+      style.setProperty('--viewport-top', `${viewport.offsetTop}px`)
+      style.setProperty('--viewport-height', `${viewport.height}px`)
+    }
+    update()
+    viewport.addEventListener('resize', update)
+    viewport.addEventListener('scroll', update)
+    return () => {
+      viewport.removeEventListener('resize', update)
+      viewport.removeEventListener('scroll', update)
+      style.removeProperty('--viewport-top')
+      style.removeProperty('--viewport-height')
+    }
+  }, [])
+}
 
 function useOnline() {
   const [online, set] = useState(isOnline)
@@ -25,7 +47,7 @@ function useOnline() {
   }, [])
   return online
 }
-type RouteState = { profileFrom?: string; fromHistory?: boolean; assessmentDismissed?: boolean }
+type RouteState = { profileFrom?: string; fromHistory?: boolean; assessmentDismissed?: string }
 function navigate(path: string, state: RouteState | null = null, replace = false) {
   if (replace) history.replaceState(state, '', path)
   else history.pushState(state, '', path)
@@ -37,30 +59,55 @@ function Language({ lang, set }: { lang: Lang; set: (v: Lang) => void }) {
     <button lang="en" aria-label="English (United States)" aria-pressed={lang === 'en'} onClick={() => set('en')}>EN</button>
   </div>
 }
-type InstallPrompt = Event & { prompt(): Promise<void>; userChoice: Promise<{ outcome: string }> }
+type InstallChoice = { outcome: 'accepted' | 'dismissed' }
+type InstallPrompt = Event & { prompt(): Promise<InstallChoice | void>; userChoice: Promise<InstallChoice> }
+type InstallState = 'installAccepted' | 'installRetry' |
+  { event: InstallPrompt; pending: boolean }
 function Install({ t }: { t: Translate }) {
-  const [prompt, setPrompt] = useState<InstallPrompt>()
+  const [state, setState] = useState<InstallState>()
   const [dismissed, setDismissed] = useState(() => localStorage.getItem('installDismissed') === 'yes')
   const standalone = matchMedia('(display-mode: standalone)').matches ||
     Boolean((navigator as Navigator & { standalone?: boolean }).standalone)
   const iphone = /iPhone|iPad|iPod/.test(navigator.userAgent) ||
     (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
   useEffect(() => {
-    const handle = (e: Event) => { e.preventDefault(); setPrompt(e as InstallPrompt) }
-    const installed = () => setDismissed(true)
+    if (standalone || dismissed || !matchMedia('(pointer: coarse)').matches) return
+    const handle = (e: Event) => {
+      e.preventDefault()
+      setState({ event: e as InstallPrompt, pending: false })
+    }
+    const installed = () => setState('installAccepted')
     addEventListener('beforeinstallprompt', handle); addEventListener('appinstalled', installed)
     return () => { removeEventListener('beforeinstallprompt', handle); removeEventListener('appinstalled', installed) }
-  }, [])
-  if (standalone || dismissed || (!iphone && (!prompt || !matchMedia('(pointer: coarse)').matches))) return null
+  }, [standalone, dismissed])
+  useEffect(() => {
+    if (state !== 'installAccepted' && !(typeof state === 'object' && state.pending)) return
+    const timer = window.setTimeout(() => setState(current => current === state ? 'installRetry' : current), 30000)
+    return () => clearTimeout(timer)
+  }, [state])
+  async function install(event: InstallPrompt) {
+    const attempt = { event, pending: true }
+    setState(attempt)
+    try {
+      // Some browsers report the choice only via userChoice.
+      const choice = await Promise.race([event.userChoice, event.prompt().then(result => result ?? event.userChoice)])
+      setState(current => current !== attempt ? current : choice.outcome === 'accepted' ? 'installAccepted' : undefined)
+    } catch {
+      setState(current => current === attempt ? 'installRetry' : current)
+    }
+  }
+  if (standalone || dismissed || (!iphone && !state)) return null
   return <aside className="install">
-    {prompt ? <button onClick={async () => { await prompt.prompt(); await prompt.userChoice; setPrompt(undefined) }}>{t('install')}</button>
-      : <p>{t('installHelp')}</p>}
+    {typeof state === 'object' && !state.pending
+      ? <button onClick={() => install(state.event)}>{t('install')}</button>
+      : <p role="status">{t(typeof state === 'object' ? 'installPending' : state ?? 'installHelp')}</p>}
     <button className="ghost icon-button" aria-label={t('dismiss')} title={t('dismiss')}
       onClick={() => { setDismissed(true); localStorage.setItem('installDismissed', 'yes') }}><Icon name="close"/></button>
   </aside>
 }
 
 function App() {
+  useVisualViewport()
   const [route, setRoute] = useState(location.pathname)
   const [lang, setLang] = useState<Lang>(() => localStorage.getItem('lang') === 'en' ? 'en' : 'uk')
   const [user, setUser] = useState<User | null | undefined>(auth ? undefined : null)
@@ -71,7 +118,9 @@ function App() {
   const t = translator(lang)
   const uid = user?.uid
   const settings = uid && preferences?.uid === uid ? preferences.settings : undefined
-  const theme = settings?.theme ?? (uid ? resolveTheme(read(uid, 'theme')) : defaultTheme)
+  const theme = settings?.theme ?? (user === undefined
+    ? resolveTheme(document.documentElement.dataset.theme)
+    : uid ? resolveTheme(localStorage.getItem('party-rater-theme:' + uid)) : defaultTheme)
   const displayName = (settings ? settings.displayName : uid ? read<string>(uid, 'displayName') : undefined) ??
     user?.displayName ?? ''
   useEffect(() => {
@@ -83,7 +132,10 @@ function App() {
     addEventListener('popstate', routeChanged)
     const stop = auth ? onAuthStateChanged(auth, u => {
       const previous = localStorage.getItem('party-rater-user')
-      if (previous && previous !== u?.uid) forget(previous)
+      if (previous && previous !== u?.uid) {
+        forget(previous)
+        localStorage.removeItem('party-rater-theme:' + previous)
+      }
       if (u) localStorage.setItem('party-rater-user', u.uid)
       else localStorage.removeItem('party-rater-user')
       setUser(u)
@@ -96,17 +148,19 @@ function App() {
     return watchPreferences(uid, (settings, confirmed) => {
       setPreferences({ uid, settings })
       if (confirmed) {
-        save(uid, 'theme', settings.theme)
+        localStorage.setItem('party-rater-theme:' + uid, settings.theme)
         if (settings.displayName) save(uid, 'displayName', settings.displayName)
         else forget(uid, 'displayName')
       }
     })
   }, [uid])
-  useEffect(() => {
+  useLayoutEffect(() => {
     const root = document.documentElement
     root.dataset.theme = theme
+    const colors = getComputedStyle(root)
+    updateFavicon(colors)
     document.querySelector('meta[name="theme-color"]')
-      ?.setAttribute('content', getComputedStyle(root).getPropertyValue('--background').trim())
+      ?.setAttribute('content', colors.getPropertyValue('--background').trim())
   }, [theme])
   useEffect(() => {
     if (!user || !online) return
@@ -121,7 +175,7 @@ function App() {
   let content: ReactNode
   if (user === undefined) content = <p role="status">{t('loading')}</p>
   else if (!user) content = <Card className="hero">
-    <img src="/mark.svg" width="144" height="144" alt=""/>
+    <Logo size={144}/>
     <h1>{t('tagline')}</h1><p>{page === 'join' ? t('invited') : t('intro')}</p>
     {auth ? <button className="primary" disabled={!online || signing} onClick={async () => {
       setSigning(true); setError(undefined)
@@ -151,14 +205,15 @@ function App() {
   </Card>
   else if (page === 'join' && validId.test(id ?? '')) content = <Join key={id} id={id} user={user} online={online} t={t}/>
   else if (page === 'event' && validId.test(id ?? '')) content = <EventRoom key={user.uid + id} id={id} user={user} online={online} t={t} lang={lang}
-    assessmentOpen={eventView === 'assessment'} autoOpenAssessment={!profileVisible && !history.state?.assessmentDismissed}
+    assessmentOpen={eventView === 'assessment'} autoOpenAssessment={!profileVisible}
+    dismissedAssessment={history.state?.assessmentDismissed}
     onAssessmentChange={(open, dismissed) => navigate('/event/' + id + (open ? '/assessment' : ''),
-      dismissed ? { assessmentDismissed: true } : null, true)}
+      dismissed ? { assessmentDismissed: dismissed } : null, true)}
     onDeleted={() => { if (location.pathname === '/event/' + id) navigate('/', null, true) }}/>
   else if (page) content = <Card><p>{t('unavailable')}</p><button onClick={() => navigate('/')}>{t('home')}</button></Card>
   else content = <History key={user.uid} user={user} online={online} t={t} lang={lang}/>
   return <div className="app">
-    <header className="header"><a href="/" onClick={e => { e.preventDefault(); navigate('/') }}><img src="/mark.svg" width="37" height="37" alt=""/>Party Rater</a>
+    <header className="header"><a href="/" onClick={e => { e.preventDefault(); navigate('/') }}><Logo size={37}/>Party Rater</a>
       {user && <button className="ghost icon-button" aria-label={t('profile')} title={t('profile')} aria-expanded={profileOpen}
         onClick={() => {
           if (!profileOpen) navigate('/profile', { profileFrom: route })
@@ -222,10 +277,7 @@ function Profile({ user, lang, setLang, theme, displayName, online, t }: {
     </fieldset>
     <label className="check"><input type="checkbox" checked={keep} onChange={e => {
       setKeep(e.target.checked); setTrusted(user.uid, e.target.checked)
-      if (e.target.checked) {
-        save(user.uid, 'theme', theme)
-        if (displayName) save(user.uid, 'displayName', displayName)
-      }
+      if (e.target.checked && displayName) save(user.uid, 'displayName', displayName)
     }}/>{t('trusted')}</label>
     <button onClick={() => { forget(user.uid); void signOut(auth!) }}>{t('signOut')}</button>
   </Card>
@@ -274,14 +326,11 @@ function HistoryEntry({ event, uid, online, t, lang }: { event: EventData; uid: 
     return () => { current = false }
   }, [event, uid, online, scoreKey])
   const rating = online ? score : read<number>(uid, scoreKey) ?? null
-  const created = dateOf(event.createdAt)
   return <button className="event-preview" onClick={() => navigate('/event/' + event.id)}>
-    <span><strong>{event.name}</strong><small>{created ? <time dateTime={created.toISOString()}>
-      {new Intl.DateTimeFormat(lang === 'uk' ? 'uk-UA' : 'en-US', { dateStyle: 'medium' }).format(created)}
-    </time> : t('creationDateUnavailable')}</small>
+    <span><strong>{event.name}</strong><EventDate value={event.createdAt} lang={lang} t={t}/>
     {event.tags.length > 0 && <span className="muted">{event.tags.map(tag => localized(tag, t)).join(' · ')}</span>}</span>
-    {rating === null ? <span aria-hidden="true">↗</span> : <span className="event-score" aria-label={t('overall') + ' ' + formatScore(rating, lang)}>
-      {formatScore(rating, lang)}
+    {rating === null ? <span aria-hidden="true">↗</span> : <span className="event-score" aria-label={t('overall') + ' ' + formatEventScore(rating, lang)}>
+      {formatEventScore(rating, lang)}
     </span>}
   </button>
 }

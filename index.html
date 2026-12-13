@@ -4,6 +4,17 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="theme-color" content="#211a1b">
+    <script>
+      // Restore the last account's colors before the stylesheet or app loads.
+      try {
+        const uid = localStorage.getItem('party-rater-user')
+        if (uid && localStorage.getItem('party-rater-theme:' + uid) === 'dark-green-glow') {
+          document.documentElement.dataset.theme = 'dark-green-glow'
+          document.querySelector('meta[name="theme-color"]').content = '#050907'
+        }
+      } catch { /* Storage may be unavailable. */ }
+    </script>
+    <link rel="stylesheet" href="/src/styles.css">
     <meta name="referrer" content="no-referrer">
     <title>Party Rater</title>
     <link rel="manifest" href="/manifest.webmanifest">

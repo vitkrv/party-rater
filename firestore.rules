@@ -1,4 +1,8 @@
 rules_version = '2';
+// Events keep ordered category IDs, revealed rounds, independent scores (scored)
+// and skipped IDs. A follow-up assessmentId is its first new category ID.
+// Only the host starts a round. Votes remain owned by individual members.
+// removedCustomIds preserves retired IDs for vote cleanup and prevents reuse.
 service cloud.firestore {
   match /databases/{database}/documents {
     function signed() { return request.auth != null; }
@@ -83,13 +87,23 @@ service cloud.firestore {
       let cid = next.order[next.order.size()-1];
       return fields.hasOnly(['order','labels','priority','updatedAt']) && next.labels is map
         && old.labels.size() < 10 && !(cid in defaults()) && !(cid in old.order) && cid.matches('[a-f0-9-]{36}')
+        && !(cid in old.get('removedCustomIds', []))
         && next.order == old.order.concat([cid]) && next.labels.keys().hasAll([cid])
         && next.labels.diff(old.labels).affectedKeys().hasOnly([cid])
         && next.labels[cid] is string && next.labels[cid].size() > 0 && next.labels[cid].size() <= 60
         && next.priority == (old.phase in ['voting','revealed'] ? old.priority.concat([cid]) : old.priority);
     }
+    function pendingCategories(e) {
+      return e.order.removeAll(e.revealed).removeAll(e.scored).removeAll(e.get('skipped', []));
+    }
+    function validRestart(old, next, fields) {
+      let pending = pendingCategories(old);
+      return fields.hasOnly(['phase','current','active','assessmentId','updatedAt'])
+        && pending.size() > 0 && next.phase == 'voting' && next.current == pending[0]
+        && next.assessmentId == next.current && next.active == old.members && next.ready == [];
+    }
     function advanceRound(old, next) {
-      let remaining = next.order.removeAll(next.revealed).removeAll(next.get('skipped', []));
+      let remaining = pendingCategories(next);
       return next.ready == [] && ((remaining.size() == 0 && next.phase == 'finished'
         && next.current == '' && next.priority == [])
         || (remaining.size() > 0 && next.phase == 'voting'
@@ -103,10 +117,15 @@ service cloud.firestore {
         && next.revealed == old.revealed.removeAll([old.current])
         && advanceRound(old, next);
     }
-    function removeDefaultCategory(old, next, fields) {
+    function validCategoryRemoval(old, next, fields) {
       let removed = old.order.removeAll(next.order);
-      return fields.hasOnly(['order','revealed','scored','skipped','phase','current','ready','priority','updatedAt'])
-        && removed.size() == 1 && removed.hasOnly(defaults())
+      return fields.hasOnly(['order','labels','removedCustomIds','revealed','scored','skipped','phase','current','ready','priority','updatedAt'])
+        && removed.size() == 1
+        && (removed.hasOnly(defaults()) ? !fields.hasAny(['labels','removedCustomIds'])
+          : (old.phase == 'finished' || removed[0] in old.revealed)
+            && next.labels.diff(old.labels).removedKeys().hasAll(removed)
+            && next.labels.diff(old.labels).affectedKeys().hasOnly(removed)
+            && next.removedCustomIds == old.get('removedCustomIds', []).concat(removed))
         && next.order == old.order.removeAll(removed)
         && next.revealed == old.revealed.removeAll(removed)
         && next.scored == old.scored.removeAll(removed)
@@ -118,6 +137,7 @@ service cloud.firestore {
     function transition(old, next, fields) {
       return (old.phase == 'lobby' && old.order.size() > 0 && fields.hasOnly(['phase','current','updatedAt'])
           && next.phase == 'voting' && next.current == old.order[0])
+        || (old.phase == 'finished' && validRestart(old, next, fields))
         || (old.phase == 'voting' && fields.hasOnly(['phase','revealed','updatedAt'])
           && next.phase == 'revealed' && old.active.size() > 0 && old.ready.hasAll(old.active)
           && next.revealed == old.revealed.concat([old.current]))
@@ -134,7 +154,7 @@ service cloud.firestore {
           && (fields.hasAny(['blocked']) ? (next.blocked.size() > old.blocked.size()
               ? remove(old, next, fields) : restore(id, old, next, fields))
             : fields.hasAny(['order']) && old.phase != 'lobby' && next.order.size() < old.order.size()
-              ? removeDefaultCategory(old, next, fields)
+              ? validCategoryRemoval(old, next, fields)
             : fields.hasAny(['skipped']) ? skipCategory(old, next, fields)
             : fields.hasAny(['phase']) ? transition(old, next, fields)
             : fields.hasAny(['labels']) ? category(old, next, fields)

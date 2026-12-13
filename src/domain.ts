@@ -3,9 +3,9 @@ export const tags = ['restaurant', 'cafe', 'sport', 'outdoors', 'culture', 'othe
 export type Details = { name: string; link: string; tags: string[] }
 export type EventData = Details & {
   id: string; host: string; members: string[]; active: string[]; blocked: string[];
-  phase: 'lobby' | 'voting' | 'revealed' | 'finished'; current: string;
+  phase: 'lobby' | 'voting' | 'revealed' | 'finished'; current: string; assessmentId?: string;
   order: string[]; revealed: string[]; priority: string[]; labels: Record<string, string>;
-  ready: string[]; scored: string[]; skipped?: string[]; deleting?: boolean; createdAt?: { toDate(): Date }; updatedAt?: { toDate(): Date }
+  ready: string[]; scored: string[]; skipped?: string[]; removedCustomIds?: string[]; deleting?: boolean; createdAt?: { toDate(): Date }; updatedAt?: { toDate(): Date }
 }
 export type Member = { name: string; done: string[] }
 export type Vote = { uid: string; score: number }
@@ -22,7 +22,8 @@ export function eventRating(e: EventData, votes: Record<string, Vote[]>, readabl
   return overall(categories.map(cid => votes[cid]))
 }
 export const nextCategory = (e: EventData) =>
-  [...e.priority, ...e.order].find(id => id !== e.current && !e.revealed.includes(id) && !e.skipped?.includes(id))
+  [...e.priority, ...e.order].find(id => id !== e.current && !e.revealed.includes(id) &&
+    !e.scored.includes(id) && !e.skipped?.includes(id))
 export const missedCategories = (e: EventData, done: string[]) =>
   (e.phase === 'finished' ? e.order : e.revealed).filter(id => !done.includes(id) && !e.skipped?.includes(id))
 

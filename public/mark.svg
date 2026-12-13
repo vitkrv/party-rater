@@ -1,1 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192"><rect width="192" height="192" rx="44" fill="#241b20"/><path d="M50 92c0-29 19-49 46-49s46 20 46 49v23c0 21-20 36-46 36s-46-15-46-36z" fill="#eeb195"/><path d="m62 67 22 12m46-12-22 12" stroke="#241b20" stroke-width="7" stroke-linecap="round"/><circle cx="78" cy="97" r="5" fill="#241b20"/><circle cx="114" cy="97" r="5" fill="#241b20"/><path d="M83 116q13 14 26 0" stroke="#241b20" stroke-width="5" fill="none" stroke-linecap="round"/><path d="M143 36v21m-10-11h20M41 123v17m-8-9h16" stroke="#f5d0a6" stroke-width="5" stroke-linecap="round"/></svg>
+<svg id="logo" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192">
+  <rect width="192" height="192" rx="44" fill="var(--background, #241b20)"/>
+  <path fill="var(--focus, #f5d0a6)" stroke="var(--focus, #f5d0a6)" stroke-width="6" stroke-linejoin="round"
+        d="M96 27 103 42 120 44 108 56 111 72 96 64 81 72 84 56 72 44 89 42Z"/>
+  <path fill="var(--accent, #eeb195)" d="M29 115C55 74 99 72 132 108L159 87Q168 81 166 92L160 118 166 144Q168 155 159 149L132 128C99 164 55 162 29 121Q27 118 29 115Z"/>
+  <circle cx="62" cy="114" r="7" fill="var(--background, #241b20)"/>
+</svg>

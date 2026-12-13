@@ -21,9 +21,6 @@ const catalog = {
   link: ['Посилання (необов’язково)', 'Link (optional)'],
   tags: ['Теги', 'Tags'],
   categories: ['Категорії', 'Categories'],
-  defaultCategories: ['Стандартні категорії', 'Predefined categories'],
-  removeCategory: ['Видалити категорію', 'Remove category'],
-  confirmRemoveCategory: ['Категорію та її оцінки буде вилучено з результатів події.', 'This category and its scores will be removed from the event results.'],
   skipCategory: ['Пропустити категорію', 'Skip category'],
   skipShort: ['Пропустити', 'Skip'],
   confirmSkipCategory: ['Оцінки цієї категорії не враховуватимуться в загальній оцінці події.', 'Scores for this category will be excluded from the overall event score.'],
@@ -35,8 +32,8 @@ const catalog = {
   deleteEventFailed: ['Не вдалося завершити видалення. Спробуйте ще раз.', 'Could not finish deleting the event. Try again.'],
   cancel: ['Скасувати', 'Cancel'],
   edit: ['Редагувати подію', 'Edit event'],
+  eventActions: ['Дії з подією', 'Event actions'],
   invalidLink: ['Введіть дійсне посилання HTTP або HTTPS.', 'Enter a valid HTTP or HTTPS link.'],
-  eventLink: ['Посилання на подію', 'Event link'],
   invite: ['Скопіювати запрошення', 'Copy invitation'],
   copied: ['Посилання скопійовано.', 'Invitation link copied.'],
   join: ['Долучитися до події', 'Join event'],
@@ -50,12 +47,12 @@ const catalog = {
   remove: ['Вилучити', 'Remove'],
   restore: ['Відновити доступ', 'Restore access'],
   confirmRemove: ['Вилучити учасника та закрити йому доступ до події?', 'Remove this participant and revoke their event access?'],
-  owner: ['Ведучий', 'Host'],
+  owner: ['Хост', 'Host'],
   away: ['Поза раундом', 'Out of round'],
   leave: ['Вийти з оцінювання', 'Leave live voting'],
   enter: ['Долучитися до оцінювання', 'Join live voting'],
   catchup: ['Оцініть пропущені категорії', 'Catch up on missed categories'],
-  wait: ['Зачекайте, поки ведучий відкриє результати.', 'Waiting for the host to reveal scores.'],
+  wait: ['Зачекайте, поки хост відкриє результати.', 'Waiting for the host to reveal scores.'],
   voted: ['проголосували', 'voted'],
   submitted: ['Оцінку збережено', 'Score submitted'],
   score: ['Ваша оцінка', 'Your score'],
@@ -65,11 +62,13 @@ const catalog = {
   scoreSlider: ['Повзунок оцінки', 'Score slider'],
   savingScore: ['Зберігаємо оцінку…', 'Saving score…'],
   closeRating: ['Закрити', 'Close'],
-  editScore: ['Змінити оцінку', 'Edit score'],
+  editScores: ['Редагувати оцінки', 'Edit scores'],
+  removeCategory: ['Видалити категорію', 'Remove category'],
+  confirmRemoveCategory: ['Категорію та оцінки всіх учасників у ній буде вилучено з результатів події. Цю дію не можна скасувати.', 'This category and everyone’s scores for it will be removed from the event results. This can’t be undone.'],
   reveal: ['Показати оцінки', 'Reveal scores'],
   next: ['Наступна категорія', 'Next category'],
   finish: ['Завершити', 'Finish'],
-  results: ['Результати', 'Results'],
+  scores: ['Оцінки', 'Scores'],
   overall: ['Загальна оцінка', 'Overall score'],
   pending: ['Оцінок ще немає', 'No scores yet'],
   comments: ['Коментарі', 'Comments'],
@@ -87,7 +86,7 @@ const catalog = {
   themeSaveFailed: ['Не вдалося зберегти тему. Спробуйте ще раз.', 'Could not save the theme. Try again.'],
   trusted: ['Зберігати відкриті події для читання офлайн на цьому пристрої', 'Save opened events for offline reading on this device'],
   offline: ['Офлайн · збережені дані', 'Offline · saved data'],
-  unavailable: ['Подія недоступна. Перевірте посилання або зверніться до ведучого.', 'Event unavailable. Check your link or ask the host.'],
+  unavailable: ['Подія недоступна. Перевірте посилання або зверніться до хоста.', 'Event unavailable. Check your link or ask the host.'],
   joinError: ['Не вдалося долучитися. Подія може бути заповнена або доступ обмежено.', 'Could not join. The event may be full or access may be restricted.'],
   restoreError: ['Не вдалося відновити доступ. Перевірте, чи є вільне місце.', 'Could not restore access. Check that the event has an open spot.'],
   failed: ['Не вдалося зберегти зміни. Оновіть подію й повторіть спробу.', 'Could not save changes. Refresh the event and try again.'],
@@ -97,6 +96,9 @@ const catalog = {
   missingOffline: ['Ця подія ще не збережена на пристрої. Підключіться до інтернету.', 'This event isn’t saved on this device yet. Reconnect to view it.'],
   more: ['Більше подій', 'More events'],
   install: ['Встановити Party Rater', 'Install Party Rater'],
+  installPending: ['Підтвердьте встановлення у вікні браузера.', 'Confirm installation in the browser prompt.'],
+  installAccepted: ['Запит на встановлення надіслано. Перевірте список застосунків.', 'Installation requested. Check your apps for Party Rater.'],
+  installRetry: ['Якщо Party Rater немає у списку застосунків, відкрийте меню браузера й виберіть «Встановити застосунок» або «На початковий екран».', 'If Party Rater is missing from your apps, open the browser menu and choose Install app or Add to Home screen.'],
   installHelp: ['У Safari відкрийте меню «Поширити» й виберіть «На початковий екран».', 'In Safari, open Share and choose Add to Home Screen.'],
   dismiss: ['Закрити', 'Dismiss'],
   atmosphere: ['Атмосфера', 'Atmosphere'],
@@ -118,5 +120,6 @@ export type Key = keyof typeof catalog
 export type Translate = (key: Key) => string
 export const translator = (lang: Lang): Translate => key => catalog[key][lang === 'uk' ? 0 : 1]
 export const localized = (key: string, t: Translate) => Object.hasOwn(catalog, key) ? t(key as Key) : key
-export const formatScore = (score: number | null, lang: Lang) => score === null ? '—' :
-  new Intl.NumberFormat(lang === 'uk' ? 'uk-UA' : 'en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(score)
+export const formatScore = (score: number | null, lang: Lang, digits = 2) => score === null ? '—' :
+  new Intl.NumberFormat(lang === 'uk' ? 'uk-UA' : 'en-US', { maximumFractionDigits: digits }).format(score)
+export const formatEventScore = (score: number, lang: Lang) => formatScore(score, lang, 1)

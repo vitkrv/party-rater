@@ -15,10 +15,17 @@ test('manual reveal requires every active participant', () => {
   assert.equal(canReveal({ ...e, active: [] }), false)
 })
 test('new categories take priority, and catch-up follows reveals', () => {
-  const e = { phase: 'revealed', current: 'a', revealed: ['a'], order: ['a', 'b', 'c', 'd'], priority: ['c','d'] }
+  const e = { phase: 'revealed', current: 'a', revealed: ['a'], scored: [], order: ['a', 'b', 'c', 'd'], priority: ['c','d'] }
   assert.equal(nextCategory(e), 'c')
   assert.deepEqual(missedCategories(e, []), ['a'])
   assert.deepEqual(missedCategories({...e, phase: 'finished'}, ['a', 'c']), ['b', 'd'])
+})
+test('follow-up assessments only visit categories without previous scores or skips', () => {
+  const e = { phase: 'finished', current: '', priority: [], order: ['a', 'b', 'c', 'd', 'e'],
+    revealed: ['a'], scored: ['c'], skipped: ['d'] }
+  assert.equal(nextCategory(e), 'b')
+  assert.equal(nextCategory({ ...e, current: 'b' }), 'e')
+  assert.equal(nextCategory({ ...e, revealed: ['a', 'b', 'e'] }), undefined)
 })
 test('links, scores and comment character counts', () => {
   assert.equal(safeLink('javascript:alert(1)'), null)

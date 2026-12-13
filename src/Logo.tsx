@@ -1,8 +1,9 @@
-import artwork from '../public/mark.svg?raw'
+import artwork from './mark.svg?raw'
+import logoUrl from './mark.svg?no-inline'
 
 export function Logo({ size }: { size: number }) {
   return <svg width={size} height={size} viewBox="0 0 192 192" aria-hidden="true">
-    <use href="/mark.svg#logo"/>
+    <use href={logoUrl + '#logo'}/>
   </svg>
 }
 

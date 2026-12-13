@@ -71,6 +71,23 @@ test('only the host can skip the current category and its existing votes become 
   await assertSucceeds(updateDoc(event(host), { order: [category, 'food'], current: 'food', updatedAt: serverTimestamp() }))
 })
 
+test('only the host can remove a skipped custom category without changing the live round', async () => {
+  const host = db('host')
+  const cid = 'b0000000-0000-4000-8000-000000000000'
+  await join('friend')
+  await updateDoc(event(host), { order: [category, 'food'], updatedAt: serverTimestamp() })
+  await start()
+  await updateDoc(event(host), { order: [category, 'food', cid], labels: { [cid]: 'Music' },
+    priority: [cid], updatedAt: serverTimestamp() })
+  await updateDoc(event(host), { skipped: [category], current: cid, priority: [], updatedAt: serverTimestamp() })
+  await updateDoc(event(host), { skipped: [category, cid], current: 'food', updatedAt: serverTimestamp() })
+  const remove = { order: [category, 'food'], labels: {}, removedCustomIds: [cid], skipped: [category], updatedAt: serverTimestamp() }
+  await assertFails(updateDoc(event(db('friend')), remove))
+  await assertFails(updateDoc(event(host), { ...remove, skipped: [] }))
+  await assertFails(updateDoc(event(host), { ...remove, current: category }))
+  await assertSucceeds(updateDoc(event(host), remove))
+})
+
 test('only hosts can remove categories, retiring custom IDs and preserving unrelated data', async () => {
   const host = db('host')
   const custom = 'a0000000-0000-4000-8000-000000000000'

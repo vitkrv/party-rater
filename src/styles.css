@@ -350,6 +350,8 @@ progress { width: 100%; height: .65rem; accent-color: var(--accent); }
 .score-choice-row { display: flex; gap: .5rem; }
 .score-choice { flex: 1; min-width: 0; text-align: left; overflow-wrap: anywhere; }
 .score-choice strong { color: var(--accent); }
+.skipped-choice { min-height: 44px; padding: .5rem .9rem; color: var(--muted); flex-wrap: wrap; gap: .25rem; }
+.skipped-choice small { margin: 0; }
 #edit-scores-title { overflow-wrap: anywhere; outline: none; }
 .score-pad { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .55rem; }
 .score-pad button { height: clamp(44px, 8dvh, 64px); font-size: 1.35rem; padding: 0; }

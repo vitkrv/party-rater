@@ -119,7 +119,7 @@ function LiveRoom({ id, event: e, deleteButton, user, t, lang, assessmentOpen, o
   const inAssessment = live && assessmentOpen
   const revealedVotes = e.phase === 'revealed' && readable.includes(e.current) ? groupVotes[e.current] : undefined
   const catchingUp = !active && e.phase !== 'finished' && e.phase !== 'lobby' && missed.length > 0
-  const editable = catchingUp ? readable : eligible
+  const editorCategories = e.order.filter(cid => e.skipped?.includes(cid) || (catchingUp ? readable : eligible).includes(cid))
   const category = inAssessment
     ? (catchingUp ? missed[0] : e.phase === 'voting' && active ? e.current : undefined)
     : undefined
@@ -318,8 +318,9 @@ function LiveRoom({ id, event: e, deleteButton, user, t, lang, assessmentOpen, o
       <Scores e={e} votes={groupVotes} people={people} t={t} lang={lang} readable={readable}>
         {canAddCategory && <button className="icon-button" aria-label={t('addCategory')} title={t('addCategory')}
           aria-haspopup="dialog" disabled={busy || addingCategory} onClick={openCategoryDialog}><Icon name="plus"/></button>}
-        <ScoreEditor t={t} disabled={busy} categories={editable.map(cid => ({
-          id: cid, name: categoryName(e, cid, t), score: groupVotes[cid]?.find(v => v.uid === user.uid)?.score,
+        <ScoreEditor t={t} disabled={busy} categories={editorCategories.map(cid => ({
+          id: cid, name: categoryName(e, cid, t), skipped: e.skipped?.includes(cid),
+          score: groupVotes[cid]?.find(v => v.uid === user.uid)?.score,
         }))} onSave={(cid, score) => saveVote(id, cid, user, score)}
           onRemove={host ? cid => changeEvent(id, user, 'removeCategory', { category: cid }) : undefined}/>
       </Scores>}
@@ -392,7 +393,7 @@ function EventHeader({ event, score, t, lang }: {
 }
 
 function ScoreEditor({ t, categories, disabled, onSave, onRemove }: {
-  t: Translate; categories: { id: string; name: string; score?: number }[]; disabled: boolean
+  t: Translate; categories: { id: string; name: string; score?: number; skipped?: boolean }[]; disabled: boolean
   onSave: (id: string, score: number) => Promise<void>
   onRemove?: (id: string) => Promise<void>
 }) {
@@ -405,7 +406,7 @@ function ScoreEditor({ t, categories, disabled, onSave, onRemove }: {
   const [selectedId, setSelectedId] = useState<string>()
   const [pending, setPending] = useState<number>()
   const [failed, setFailed] = useState(false)
-  const category = categories.find(item => item.id === selectedId)
+  const category = categories.find(item => item.id === selectedId && !item.skipped)
   const saving = pending !== undefined
   useEffect(() => {
     if (dialog.current?.open) {
@@ -458,9 +459,11 @@ function ScoreEditor({ t, categories, disabled, onSave, onRemove }: {
           {[10, 7, 8, 9, 4, 5, 6, 1, 2, 3, 0].map(n => <button key={n} disabled={saving}
             aria-pressed={(pending ?? category.score) === n} onClick={() => void save(category.id, n)}>{n}</button>)}
         </div> : categories.map(item => <div className="score-choice-row" key={item.id}>
-          <button className="row score-choice" onClick={() => setSelectedId(item.id)}>
+          {item.skipped ? <div className="row score-choice skipped-choice">
+            <span>{item.name}</span><small>{t('skippedCategory')}</small>
+          </div> : <button className="row score-choice" onClick={() => setSelectedId(item.id)}>
             <span>{item.name}</span><strong>{item.score ?? '—'}</strong>
-          </button>
+          </button>}
           {onRemove && <button className="danger icon-button" aria-haspopup="dialog"
             aria-label={t('removeCategory') + ' ' + item.name} title={t('removeCategory')} onClick={() => {
               setTarget(item)

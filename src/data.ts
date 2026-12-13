@@ -204,7 +204,8 @@ export async function changeEvent(id: string, u: User, action: Action, options: 
       }
       case 'removeCategory': {
         const cid = options.category
-        if (!cid || !e.order.includes(cid) || (e.phase !== 'finished' && !e.revealed.includes(cid))) throw new Error('category')
+        if (!cid || !e.order.includes(cid) ||
+          (e.phase !== 'finished' && !e.revealed.includes(cid) && !e.skipped?.includes(cid))) throw new Error('category')
         const edited = { ...e, order: without(e.order, cid), revealed: without(e.revealed, cid), scored: without(e.scored, cid) }
         changed = { order: edited.order, revealed: edited.revealed, scored: edited.scored }
         if (Object.hasOwn(e.labels, cid)) {

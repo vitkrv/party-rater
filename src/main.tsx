@@ -352,5 +352,8 @@ function Join({ id, user, online, t }: { id: string; user: User; online: boolean
   </Card>
 }
 
-if (import.meta.env.PROD && 'serviceWorker' in navigator) void navigator.serviceWorker.register('/sw.js').catch(() => {})
+if (import.meta.env.PROD && 'serviceWorker' in navigator) {
+  void navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' })
+    .catch(error => console.warn('Service worker registration failed', error))
+}
 createRoot(document.getElementById('root')!).render(<StrictMode><App/></StrictMode>)

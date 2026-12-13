@@ -1,5 +1,37 @@
 import { devices, expect, test, type Page } from '@playwright/test'
 
+test('mobile install artwork refreshes online and remains available offline', async ({ browser }) => {
+  const context = await browser.newContext(devices['Pixel 5'])
+  const page = await context.newPage()
+  await page.goto('/')
+  await page.waitForFunction(() => navigator.serviceWorker.controller !== null)
+  const manifest = await page.evaluate(async () => (await fetch('/manifest.webmanifest')).json())
+  expect(manifest.icons.map((icon: { sizes: string }) => icon.sizes)).toEqual(['192x192', '512x512'])
+  await expect(page.locator('link[rel="apple-touch-icon"]')).toHaveAttribute('href', manifest.icons[0].src)
+  await context.setOffline(true)
+  await page.reload()
+  await expect.poll(() => page.locator('header use').first().evaluate(el => el.getBoundingClientRect().width)).toBeGreaterThan(0)
+  for (const icon of manifest.icons) {
+    expect(icon.src).toMatch(/^\/assets\/icon-\d+-[a-f0-9]+\.png$/)
+    const size = await page.evaluate(async src => {
+      const image = new Image()
+      image.src = src
+      await image.decode()
+      return image.width + 'x' + image.height
+    }, icon.src)
+    expect(size).toBe(icon.sizes)
+  }
+  await context.setOffline(false)
+  const refreshed = await page.evaluate(async () => {
+    const name = (await caches.keys()).find(key => key.startsWith('party-rater:'))!
+    const cache = await caches.open(name)
+    await cache.put('/manifest.webmanifest', Response.json({ icons: [] }))
+    return (await fetch('/manifest.webmanifest')).json()
+  })
+  expect(refreshed).toEqual(manifest)
+  await context.close()
+})
+
 test('mobile installation handles stalled, failed and accepted browser prompts', async ({ browser }) => {
   const context = await browser.newContext(devices['Pixel 5'])
   const page = await context.newPage()
@@ -377,7 +409,8 @@ test('two accounts join, comment, vote privately and open history offline', asyn
   await scoreActions.getByRole('button', { name: 'Edit scores' }).click()
   const scorePicker = host.getByRole('dialog', { name: 'Edit scores' })
   await expect(scorePicker.getByRole('button', { name: /^Atmosphere/ })).toContainText('10')
-  await expect(scorePicker.getByText('Enjoyment')).toHaveCount(0)
+  await expect(scorePicker.locator('.skipped-choice')).toHaveText([/Enjoyment\s*Skipped/, /Food quality\s*Skipped/])
+  await expect(scorePicker.getByRole('button', { name: /^Enjoyment/ })).toHaveCount(0)
   await scorePicker.getByRole('button', { name: /^Service/ }).click()
   const pad = host.locator('.score-pad')
   await expect(pad.getByRole('button')).toHaveText(['10', '7', '8', '9', '4', '5', '6', '1', '2', '3', '0'])
@@ -420,6 +453,7 @@ test('two accounts join, comment, vote privately and open history offline', asyn
   await expect(host.locator('.category-score')).toHaveText(['5', '6', '5', '5'])
   await guest.getByRole('button', { name: 'Edit scores' }).click()
   const guestPicker = guest.getByRole('dialog', { name: 'Edit scores' })
+  await expect(guestPicker.getByText('Lighting', { exact: true })).toBeVisible()
   await expect(guestPicker.getByRole('button', { name: /Remove category/ })).toHaveCount(0)
   await guestPicker.getByRole('button', { name: 'Close' }).click()
   await scoreActions.getByRole('button', { name: 'Edit scores' }).click()
@@ -435,7 +469,15 @@ test('two accounts join, comment, vote privately and open history offline', asyn
   await expect(confirmation).toBeHidden()
   await expect(scorePicker).toBeVisible()
   await expect(removePrice).toHaveCount(0)
+  for (const name of ['Enjoyment', 'Lighting']) {
+    await scorePicker.getByRole('button', { name: 'Remove category ' + name }).click()
+    await expect(confirmation.getByText(name, { exact: true })).toBeVisible()
+    await confirmation.getByRole('button', { name: 'Remove category' }).click()
+    await expect(confirmation).toBeHidden()
+    await expect(scorePicker.getByText(name, { exact: true })).toHaveCount(0)
+  }
   await scorePicker.getByRole('button', { name: 'Close' }).click()
+  await expect(guest.locator('.skipped-category')).toHaveText([/Food quality\s*Skipped/])
   await expect(header.locator('.event-score')).toHaveText('5')
   await expect(guest.locator('summary').filter({ hasText: 'Price' })).toHaveCount(0)
   await editButton.click()

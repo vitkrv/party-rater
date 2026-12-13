@@ -11,8 +11,9 @@ import { resolveTheme, type ThemeId } from './themes'
 export const demo = import.meta.env.VITE_USE_EMULATORS === 'true'
 const projectId = demo ? 'demo-party-rater' : import.meta.env.VITE_FIREBASE_PROJECT_ID
 const apiKey = demo ? 'demo-api-key' : import.meta.env.VITE_FIREBASE_API_KEY
+const authDomain = import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || projectId + '.firebaseapp.com'
 const app = projectId && apiKey ? initializeApp({
-  projectId, apiKey, authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || projectId + '.firebaseapp.com',
+  projectId, apiKey, authDomain,
   appId: import.meta.env.VITE_FIREBASE_APP_ID,
 }) : null
 export const auth = app ? getAuth(app) : null
@@ -21,9 +22,9 @@ if (demo && auth && database) {
   connectAuthEmulator(auth, 'http://localhost:9099')
   connectFirestoreEmulator(database, 'localhost', 8080)
 }
-// Local origins do not serve Firebase Hosting's same-origin redirect helper.
+// Chrome can block the redirect helper's storage when it is on a different origin.
 export const usesPopupLogin = demo || import.meta.env.DEV ||
-  ['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname)
+  window.location.origin !== `https://${authDomain}`
 
 export function login() {
   const provider = new GoogleAuthProvider()

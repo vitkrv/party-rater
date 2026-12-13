@@ -27,9 +27,9 @@ Run `npx playwright install chromium` and `npm run test:e2e` to check the full f
 
 ## Connect your Firebase project
 
-Create a web app and Firestore database in your Firebase Spark project. Enable the Google sign-in provider and add the local and hosted domains you use to Authentication's authorized domains. Fill in `.env.local` from the web app config and set `VITE_USE_EMULATORS=false`. Use the matching Hosting domain for the auth handler when serving the app there. Configure an OAuth redirect URI if a custom domain requires it.
+Create a web app and Firestore database in your Firebase Spark project. Enable the Google sign-in provider and add the local and hosted domains you use to Authentication's authorized domains. Fill in `.env.local` from the web app config and set `VITE_USE_EMULATORS=false`. For redirect sign-in on a custom Firebase Hosting domain, set `VITE_FIREBASE_AUTH_DOMAIN` to that hostname and register its `https://<hostname>/__/auth/handler` OAuth redirect URI.
 
-Local development and loopback previews open Google sign-in in a pop-up. When using your real Firebase project locally, add `localhost` under Authentication → Settings → Authorized domains. Use the hostname without a protocol or port. Keep `VITE_FIREBASE_AUTH_DOMAIN` pointed at your Firebase Hosting auth domain and allow browser pop-ups for the local app.
+Google sign-in uses a redirect when the app and Firebase auth handler share an HTTPS origin. It opens a pop-up on other origins, including local development and the `web.app` alias when the handler is on `firebaseapp.com`. When using your real Firebase project locally, add `localhost` under Authentication → Settings → Authorized domains. Use the hostname without a protocol or port.
 
 ```powershell
 npm run build

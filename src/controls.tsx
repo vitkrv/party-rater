@@ -13,9 +13,9 @@ export function EventDate({ value, lang, t }: { value: EventData['createdAt']; l
 export function Card({ children, className = '' }: { children: ReactNode; className?: string }) {
   return <section className={'card ' + className}>{children}</section>
 }
-export function DetailsForm({ t, existing, disabled, onSave, onCancel, submitLabel = t('save') }: {
+export function DetailsForm({ t, existing, disabled, onSave, onCancel, submitLabel = t('save'), children }: {
   t: Translate; existing?: Details; disabled: boolean; onSave: (d: Details) => Promise<void>;
-  onCancel?: () => void; submitLabel?: string
+  onCancel?: () => void; submitLabel?: string; children?: ReactNode
 }) {
   const [name, setName] = useState(existing?.name || '')
   const [link, setLink] = useState(existing?.link || '')
@@ -36,6 +36,7 @@ export function DetailsForm({ t, existing, disabled, onSave, onCancel, submitLab
     <label>{t('link')}<input value={link} onChange={e => setLink(e.target.value)} maxLength={2048} inputMode="url"/></label>
     <fieldset><legend>{t('tags')}</legend><div className="chips">{tags.map(tag => <button type="button" key={tag} aria-pressed={selected.includes(tag)}
       onClick={() => setSelected(toggle(selected, tag))}>{t(tag)}</button>)}</div></fieldset>
+    {children && <fieldset disabled={busy || disabled}>{children}</fieldset>}
     {error && <p role="alert">{t(error)}</p>}
     <div className="actions"><button className="primary" disabled={busy || disabled || !name.trim()}>{submitLabel}</button>
       {onCancel && <button type="button" onClick={onCancel}>{t('cancel')}</button>}</div>

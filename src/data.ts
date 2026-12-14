@@ -286,6 +286,12 @@ export async function saveComment(id: string, uid: string, text: string) {
   })
 }
 
+export async function removeComment(id: string, uid: string) {
+  await runTransaction(db(), async tx => {
+    tx.delete(note(id, uid))
+  })
+}
+
 export function watchHistory(uid: string, size: number, callback: (events: EventData[], more: boolean) => void, fail: (e: Error) => void) {
   const q = query(collection(db(), 'events'), where('members', 'array-contains', uid),
     orderBy('updatedAt', 'desc'), limit(size + 1))

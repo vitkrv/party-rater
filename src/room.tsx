@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import type { User } from 'firebase/auth'
-import { changeEvent, copyInvite, deleteEvent, saveComment, saveVote, watchComments, watchEvent, watchPeople, watchVotes } from './data'
+import { changeEvent, copyInvite, deleteEvent, removeComment, saveComment, saveVote, watchComments, watchEvent, watchPeople, watchVotes } from './data'
 import { dateOf, forget, forgetEvent, read, save, type SavedEvent } from './cache'
 import { average, canReveal, characterCount, eventRating, missedCategories, nextCategory, ratedCategories,
   type EventData, type Member, type Note, type Vote } from './domain'
@@ -94,8 +94,6 @@ function LiveRoom({ id, event: e, deleteButton, user, t, lang, assessmentOpen, o
   const [busy, setBusy] = useState(false)
   const editDialog = useRef<HTMLDialogElement>(null)
   const [editing, setEditing] = useState(false)
-  const [showPeople, setShowPeople] = useState(e.phase === 'lobby')
-  const [showComments, setShowComments] = useState(true)
   const [custom, setCustom] = useState('')
   const [addingCategory, setAddingCategory] = useState(false)
   const [categoryError, setCategoryError] = useState(false)
@@ -305,9 +303,24 @@ function LiveRoom({ id, event: e, deleteButton, user, t, lang, assessmentOpen, o
         onSave={async details => {
           await changeEvent(id, user, 'details', { details })
           editDialog.current?.close()
-        }}/>}
+        }}>
+        {(e.members.length > 1 || e.blocked.length > 0) && <>
+          <hr className="participant-divider"/>
+          <h3>{t('people')}</h3>
+          <small>{t('accessChanges')}</small>
+          <ul className="clean participant-management">
+            {[...e.members, ...e.blocked].filter(uid => uid !== user.uid).map(uid => <li className="row" key={uid}>
+              <span>{people?.[uid]?.name ?? '…'}</span>
+              {e.blocked.includes(uid)
+                ? <button type="button" disabled={e.members.length >= 20} onClick={() => void action('restore', { target: uid })}>{t('restore')}</button>
+                : <button type="button" onClick={() => { if (confirm(t('confirmRemove'))) void action('remove', { target: uid }) }}>{t('remove')}</button>}
+            </li>)}
+          </ul>
+          {error && <p className="notice" role="alert">{t(error)}</p>}
+        </>}
+      </DetailsForm>}
     </dialog>}
-    {error && <p className="notice" role="alert">{t(error)}</p>}
+    {!editing && error && <p className="notice" role="alert">{t(error)}</p>}
     {e.phase === 'lobby' && <Card>
       <h2>{t('categories')}</h2>
       <ul className="clean">{e.order.map(cid => <li key={cid}>{categoryName(e, cid, t)}</li>)}</ul>
@@ -325,23 +338,11 @@ function LiveRoom({ id, event: e, deleteButton, user, t, lang, assessmentOpen, o
           onRemove={host ? cid => changeEvent(id, user, 'removeCategory', { category: cid }) : undefined}/>
       </Scores>}
     {addCategoryDialog}
-    <Card>
-      <button className="section-button" aria-expanded={showPeople} onClick={() => setShowPeople(!showPeople)}>
-        {t('people')} <span>{e.members.length}/20</span></button>
-      {showPeople && <ul className="clean">{[...e.members, ...(host ? e.blocked : [])].map(uid => <li className="row" key={uid}>
-        <span>{people?.[uid]?.name ?? '…'} {uid === e.host ? <small>{t('owner')}</small>
-          : !e.active.includes(uid) && e.phase !== 'finished' && <small>{t('away')}</small>}
-          {e.phase === 'voting' && e.ready.includes(uid) && <small>{t('submitted')}</small>}</span>
-        {host && uid !== user.uid && (e.blocked.includes(uid)
-          ? <button disabled={busy || e.members.length >= 20} onClick={() => void action('restore', { target: uid })}>{t('restore')}</button>
-          : <button disabled={busy} onClick={() => { if (confirm(t('confirmRemove'))) void action('remove', { target: uid }) }}>{t('remove')}</button>)}
-      </li>)}</ul>}
+    <section className="stack">
+      <ParticipantTags members={e.members} people={people} t={t}/>
       {!host && active && e.phase !== 'finished' && <button disabled={busy} onClick={() => void action('leave')}>{t('leave')}</button>}
-    </Card>
-    <Card>
-      <button className="section-button" aria-expanded={showComments} onClick={() => setShowComments(!showComments)}>{t('comments')}</button>
-      {showComments && (notes ? <Comments notes={notes} people={people} t={t} lang={lang}/> : <p role="status">{t('loading')}</p>)}
-    </Card>
+    </section>
+    {notes && <Comments notes={notes} people={people} t={t} lang={lang}/>}
     <div className="event-actions" role="group" aria-label={t('eventActions')}>
       {copied && <p className="notice invite-feedback" role="status">{t('copied')}</p>}
       {invite && <div className="row notice invite-feedback">
@@ -351,6 +352,7 @@ function LiveRoom({ id, event: e, deleteButton, user, t, lang, assessmentOpen, o
       {host && <>
         <button className="icon-button" aria-label={t('edit')} title={t('edit')} aria-haspopup="dialog"
           disabled={busy} onClick={() => {
+            setError(undefined)
             setEditing(true)
             editDialog.current?.showModal()
           }}><Icon name="edit"/></button>
@@ -367,7 +369,7 @@ function LiveRoom({ id, event: e, deleteButton, user, t, lang, assessmentOpen, o
         <Icon name="play"/>
       </button>}
       <CommentAction t={t} disabled={busy || !notes} own={notes?.find(note => note.uid === user.uid)}
-        onSave={text => saveComment(id, user.uid, text)}/>
+        onSave={text => saveComment(id, user.uid, text)} onRemove={() => removeComment(id, user.uid)}/>
       {deleteButton}
     </div>
   </>
@@ -605,24 +607,37 @@ function Scores({ e, votes, people, t, lang, readable, children }: {
   </Card>
 }
 
-function CommentAction({ own, disabled, t, onSave }: {
-  own?: Note; disabled: boolean; t: Translate; onSave: (text: string) => Promise<void>
+function CommentAction({ own, disabled, t, onSave, onRemove }: {
+  own?: Note; disabled: boolean; t: Translate; onSave: (text: string) => Promise<void>; onRemove: () => Promise<void>
 }) {
   const dialog = useRef<HTMLDialogElement>(null)
+  const confirmation = useRef<HTMLDialogElement>(null)
+  const commentInput = useRef<HTMLTextAreaElement>(null)
   const [draft, setDraft] = useState('')
   const [saving, setSaving] = useState(false)
   const [failed, setFailed] = useState(false)
+  const [removeFailed, setRemoveFailed] = useState(false)
   const count = characterCount(draft)
   const label = t(own ? 'editComment' : 'addComment')
   return <>
-    <button className="icon-button" aria-label={label} title={label} aria-haspopup="dialog" disabled={disabled || saving}
+    <button className="icon-button" aria-label={label} title={label} aria-haspopup="dialog" disabled={disabled}
       onClick={() => {
         setDraft(own?.text ?? '')
         setFailed(false)
         dialog.current?.showModal()
+        commentInput.current?.focus()
       }}><Icon name={own ? 'editComment' : 'addComment'}/></button>
-    <dialog className="confirmation-dialog edit-event" ref={dialog} aria-labelledby="comment-title">
-      <h2 id="comment-title">{label}</h2>
+    <dialog className="confirmation-dialog edit-event" ref={dialog} aria-labelledby="comment-title"
+      onCancel={ev => { if (saving) ev.preventDefault() }}>
+      <div className="row">
+        <h2 id="comment-title">{label}</h2>
+        {own && <button type="button" className="danger icon-button" aria-label={t('removeComment')}
+          title={t('removeComment')} aria-haspopup="dialog" disabled={saving}
+          onClick={() => {
+            setRemoveFailed(false)
+            confirmation.current?.showModal()
+          }}><Icon name="trash"/></button>}
+      </div>
       <form className="stack" onSubmit={async ev => {
         ev.preventDefault()
         if (saving || count > 500 || !draft.trim()) return
@@ -633,14 +648,43 @@ function CommentAction({ own, disabled, t, onSave }: {
         } catch { setFailed(true) }
         finally { setSaving(false) }
       }}>
-        <label>{t('comment')}<textarea rows={4} value={draft} onChange={ev => setDraft(ev.target.value)} aria-describedby="comment-limit"/></label>
+        <textarea ref={commentInput} rows={4} value={draft} onChange={ev => setDraft(ev.target.value)}
+          aria-label={t('comment')} aria-describedby="comment-limit"/>
         <span id="comment-limit" className={count > 500 ? 'limit-error' : 'muted'}>{count}/500</span>
         {failed && <p role="alert">{t('failed')}</p>}
         <div className="actions"><button className="primary" disabled={saving || count > 500 || !draft.trim()}>{t('save')}</button>
           <button type="button" disabled={saving} onClick={() => dialog.current?.close()}>{t('cancel')}</button></div>
       </form>
     </dialog>
+    <dialog className="confirmation-dialog" ref={confirmation} aria-labelledby="remove-comment-title"
+      aria-describedby="remove-comment-description" onCancel={ev => { if (saving) ev.preventDefault() }}>
+      <div className="stack">
+        <h2 id="remove-comment-title">{t('removeComment')}</h2>
+        <p id="remove-comment-description">{t('confirmRemoveComment')}</p>
+        {removeFailed && <p role="alert">{t('failed')}</p>}
+        <div className="actions confirmation-actions">
+          <button disabled={saving} onClick={() => confirmation.current?.close()}>{t('cancel')}</button>
+          <button className="danger" disabled={saving} onClick={async () => {
+            if (saving) return
+            setSaving(true)
+            setRemoveFailed(false)
+            try {
+              await onRemove()
+              confirmation.current?.close()
+              dialog.current?.close()
+            } catch { setRemoveFailed(true) }
+            finally { setSaving(false) }
+          }}>{t('removeComment')}</button>
+        </div>
+      </div>
+    </dialog>
   </>
+}
+
+function ParticipantTags({ members, people, t }: { members: string[]; people?: Record<string, Member>; t: Translate }) {
+  return <ul className="chips participants" aria-label={t('people')}>
+    {members.map(uid => <li className="pill" key={uid}>{people?.[uid]?.name ?? '…'}</li>)}
+  </ul>
 }
 
 function Comments({ notes, people, t, lang }: {
@@ -648,13 +692,12 @@ function Comments({ notes, people, t, lang }: {
 }) {
   const formatter = new Intl.DateTimeFormat(lang === 'uk' ? 'uk-UA' : 'en-US', { dateStyle: 'medium', timeStyle: 'short' })
   return <>
-    {!notes.length && <p className="muted">{t('noComments')}</p>}
     {notes.map(n => {
       const created = dateOf(n.createdAt)
       const updated = dateOf(n.updatedAt)
       const edited = Boolean(created && updated && updated.getTime() > created.getTime())
       const timestamp = edited ? updated : created
-      return <article className="comment" key={n.uid}>
+      return <article className="card comment" key={n.uid}>
         <strong>{people?.[n.uid]?.name ?? '…'}</strong>
         <p>{n.text}</p>
         {timestamp && <small>{t(edited ? 'edited' : 'created')} <time dateTime={timestamp.toISOString()}>
@@ -673,6 +716,7 @@ function OfflineRoom({ data, t, lang }: { data: SavedEvent; t: Translate; lang: 
   return <>
     <Card className="event-head"><EventHeader event={e} score={score} t={t} lang={lang}/></Card>
     <Scores e={e} votes={votes} people={data.people} lang={lang} t={t} readable={readable}/>
-    {data.comments && <Card><h2>{t('comments')}</h2><Comments notes={data.comments} people={data.people} t={t} lang={lang}/></Card>}
+    <ParticipantTags members={e.members} people={data.people} t={t}/>
+    {data.comments && <Comments notes={data.comments} people={data.people} t={t} lang={lang}/>}
   </>
 }

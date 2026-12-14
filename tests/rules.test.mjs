@@ -236,6 +236,10 @@ test('comments are immediately visible, author owned, limited and timestamped', 
   const after = (await getDoc(note(friend, 'friend'))).data()
   assert.ok(after.createdAt.isEqual(before))
   assert.ok(after.updatedAt.toMillis() >= before.toMillis())
+  await assertFails(deleteDoc(note(host, 'friend')))
+  await assertFails(deleteDoc(note(db('outsider'), 'friend')))
+  await assertSucceeds(deleteDoc(note(friend, 'friend')))
+  assert.equal((await getDoc(note(host, 'friend'))).exists(), false)
 })
 test('removal denies all access and only the host can restore it', async () => {
   const host = db('host')

@@ -244,7 +244,8 @@ service cloud.firestore {
         allow read: if allowed(eventData(id));
         allow create: if validComment() && request.resource.data.createdAt == request.time;
         allow update: if validComment() && request.resource.data.createdAt == resource.data.createdAt;
-        allow delete: if deletingHost(eventData(id));
+        allow delete: if deletingHost(eventData(id))
+          || (allowed(eventData(id)) && allowed(getAfter(eventPath(id)).data) && me() == uid);
       }
     }
     match /preferences/{uid} {

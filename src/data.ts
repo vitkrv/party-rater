@@ -35,7 +35,14 @@ const event = (id: string) => doc(db(), 'events', id)
 const member = (id: string, uid: string) => doc(event(id), 'people', uid)
 const vote = (id: string, cid: string, uid: string) => doc(event(id), 'categories', cid, 'votes', uid)
 const note = (id: string, uid: string) => doc(event(id), 'comments', uid)
-const invite = (id: string) => doc(event(id), 'private', 'invite')
+const invite = (id: string) => doc(event(id), 'private', 'code')
+const codeRef = (code: string) => doc(db(), 'inviteCodes', code)
+const retired = (id: string) => doc(db(), 'deletedEvents', id)
+const profile = (uid: string) => doc(db(), 'friendProfiles', uid)
+const pairId = (first: string, second: string) => [first, second].sort().join('~')
+const friendship = (id: string) => doc(db(), 'friendships', id)
+const currentInvite = (id: string, uid: string) => doc(event(id), 'invitations', uid)
+const attemptRef = (id: string) => doc(db(), 'invitationAttempts', id)
 const noop = () => {}
 const preferences = (uid: string) => doc(db(), 'preferences', uid)
 
@@ -55,7 +62,10 @@ export function saveTheme(uid: string, theme: ThemeId) {
 }
 
 export async function saveDisplayName(uid: string, displayName: string) {
-  await setDoc(preferences(uid), { displayName }, { merge: true })
+  const batch = writeBatch(db())
+  batch.set(preferences(uid), { displayName }, { merge: true })
+  batch.set(profile(uid), { name: displayName })
+  await batch.commit()
   try {
     const events = await getDocsFromServer(query(collection(db(), 'events'), where('members', 'array-contains', uid)))
     const active = events.docs.filter(snap => !snap.data().deleting)
@@ -70,15 +80,27 @@ export async function saveDisplayName(uid: string, displayName: string) {
     return complete
   } catch { return false }
 }
-const token = () => Array.from(crypto.getRandomValues(new Uint8Array(24)), x => x.toString(16).padStart(2, '0')).join('')
+export const shortCode = /^[A-Za-z0-9]{6}$/
+function randomCode() {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
+  let code = ''
+  while (code.length < 6) {
+    for (const value of crypto.getRandomValues(new Uint8Array(8))) {
+      if (value < 248) code += alphabet[value % alphabet.length]
+      if (code.length === 6) break
+    }
+  }
+  return code
+}
 const asEvent = (s: DocumentSnapshot) => ({ ...s.data(), id: s.id }) as EventData
 async function person(u: User) {
   const snap = await getDocFromServer(preferences(u.uid))
-  return { name: (snap.data()?.displayName || u.displayName || 'Google').slice(0, 100), done: [], last: '' }
+  const name = (snap.data()?.displayName || u.displayName || '').trim().slice(0, 100).trim()
+  return { name: name || 'Google', done: [], last: '' }
 }
 
 export async function createEvent(u: User, details: Details) {
-  const profile = await person(u)
+  const hostRecord = await person(u)
   const ref = doc(collection(db(), 'events'))
   const batch = writeBatch(db())
   batch.set(ref, {
@@ -86,28 +108,58 @@ export async function createEvent(u: User, details: Details) {
     labels: {}, members: [u.uid], active: [u.uid], blocked: [], ready: [], scored: [],
     createdAt: serverTimestamp(), updatedAt: serverTimestamp(),
   })
-  batch.set(member(ref.id, u.uid), profile)
-  batch.set(invite(ref.id), { token: token() })
+  batch.set(member(ref.id, u.uid), hostRecord)
+  batch.set(profile(u.uid), { name: hostRecord.name })
   await batch.commit()
   return ref.id
 }
 
-export async function joinEvent(id: string, secret: string, u: User) {
+async function admit(id: string, host: string, code: string, u: User, selectedAttempt = '') {
   const existing = await getDocFromServer(event(id)).catch(error => {
     if (error.code !== 'permission-denied') throw error
     return null
   })
   if (existing?.exists()) { if (asEvent(existing).phase === 'lobby') await changeEvent(id, u, 'activate'); return }
-  const batch = writeBatch(db())
-  batch.set(doc(event(id), 'proofs', u.uid), { token: secret })
-  batch.update(event(id), { members: arrayUnion(u.uid) })
-  batch.set(member(id, u.uid), await person(u))
-  try { await batch.commit() } catch (error) {
+  const guest = await person(u)
+  const pair = pairId(host, u.uid)
+  try {
+    await runTransaction(db(), async tx => {
+      const edge = await tx.get(friendship(pair))
+      const pending = await tx.get(currentInvite(id, u.uid))
+      const candidate = pending.exists() ? await tx.get(attemptRef(pending.data().attempt)) : null
+      const attempt = candidate?.data() as Omit<Invitation, 'id'> | undefined
+      const valid = attempt?.status === 'pending' && edge.data()?.active && attempt.version === edge.data()?.version
+      const accepted = valid ? candidate!.id : ''
+      if (selectedAttempt && selectedAttempt !== accepted) throw new Error('invitation')
+      tx.set(doc(event(id), 'proofs', u.uid), { code, attempt: accepted })
+      tx.update(event(id), { members: arrayUnion(u.uid) })
+      tx.set(member(id, u.uid), guest)
+      tx.set(profile(u.uid), { name: guest.name })
+      if (!edge.data()?.active) {
+        tx.set(friendship(pair), { users: pair.split('~'), active: true, version: edge.data()?.version ?? 1, eventId: id })
+      }
+      if (accepted) tx.update(attemptRef(accepted), { status: 'accepted', resolvedAt: serverTimestamp() })
+    })
+  } catch (error) {
     // A second tab may have admitted the same account first.
     if (!(await getDocFromServer(event(id)).catch(() => null))?.exists()) throw error
   }
   const joined = await getDocFromServer(event(id))
   if (joined.exists() && asEvent(joined).phase === 'lobby') await changeEvent(id, u, 'activate')
+}
+
+export async function getLinkInvitation(code: string) {
+  if (!shortCode.test(code)) return null
+  const entry = (await getDocFromServer(codeRef(code))).data()
+  if (!entry || (await getDocFromServer(retired(entry.eventId))).exists()) return null
+  return entry as { eventId: string; host: string; title?: string; hostName?: string }
+}
+
+export async function joinEvent(code: string, u: User) {
+  const entry = await getLinkInvitation(code)
+  if (!entry) throw new Error('invitation')
+  await admit(entry.eventId, entry.host, code, u)
+  return entry.eventId as string
 }
 
 export async function validateCachedAccess(id: string) {
@@ -123,13 +175,18 @@ export async function deleteEvent(id: string, user: User) {
   const e = await runTransaction(db(), async tx => {
     const current = asEvent(await tx.get(ref))
     if (current.host !== user.uid) throw new Error('host')
+    const marker = await tx.get(retired(id))
+    const link = await tx.get(invite(id))
     if (!current.deleting) tx.update(ref, { deleting: true })
+    if (!marker.exists()) tx.set(retired(id), { deletedAt: serverTimestamp() })
+    if (link.exists()) tx.set(codeRef(link.data().code), { eventId: id, host: current.host })
     return current
   })
   // The roster includes everyone who joined, including participants the host removed.
   const participants = new Set([...e.members, ...e.blocked])
   const categories = new Set([...e.order, ...defaults, ...(e.removedCustomIds ?? [])])
-  const children = [invite(id)]
+  const pointers = await getDocsFromServer(collection(ref, 'invitations'))
+  const children = [invite(id), doc(ref, 'private', 'invite'), ...pointers.docs.map(item => item.ref)]
   for (const uid of participants) {
     children.push(member(id, uid), note(id, uid), doc(ref, 'proofs', uid))
     for (const cid of categories) children.push(vote(id, cid, uid))
@@ -141,7 +198,6 @@ export async function deleteEvent(id: string, user: User) {
     await batch.commit()
   }
   const final = writeBatch(db())
-  final.set(doc(db(), 'deletedEvents', id), { deletedAt: serverTimestamp() })
   final.delete(ref)
   await final.commit()
 }
@@ -158,9 +214,88 @@ export async function fetchEventRating(e: EventData, uid: string) {
   return average(results.map(result => result.data().score).filter((score): score is number => score !== null))
 }
 
-export async function copyInvite(id: string) {
-  const snap = await getDocFromServer(invite(id))
-  return location.origin + '/join/' + id + '#' + snap.data()?.token
+export async function copyInvite(id: string, host: User) {
+  const { name } = await person(host)
+  for (let attempt = 0; attempt < 10; attempt++) {
+    const code = await runTransaction(db(), async tx => {
+      const existing = await tx.get(invite(id))
+      const candidate = existing.exists() ? existing.data().code as string : randomCode()
+      const codeEntry = await tx.get(codeRef(candidate))
+      if (!existing.exists() && codeEntry.exists()) return null
+      const details = (await tx.get(event(id))).data()
+      const hostRecord = (await tx.get(member(id, host.uid))).data()
+      if (!details || !hostRecord) throw new Error('invitation')
+      if (!existing.exists()) tx.set(invite(id), { code: candidate })
+      tx.set(codeRef(candidate), { eventId: id, host: host.uid, title: details.name, hostName: hostRecord.name })
+      tx.set(profile(host.uid), { name })
+      return candidate
+    })
+    if (code) return location.origin + '/join/' + code
+  }
+  throw new Error('invitation code collision')
+}
+
+export type Friendship = { id: string; users: string[]; version: number; active: boolean }
+export type Invitation = {
+  id: string; eventId: string; host: string; recipient: string; pair: string; version: number;
+  title: string; hostName: string; status: 'pending' | 'accepted' | 'declined';
+  createdAt: { toMillis: () => number } | null
+}
+export function watchFriends(uid: string, update: (friends: Friendship[]) => void, error: () => void) {
+  return onSnapshot(query(collection(db(), 'friendships'), where('users', 'array-contains', uid)), snapshot => {
+    update(snapshot.docs.map(item => ({ ...item.data(), id: item.id }) as Friendship))
+  }, error)
+}
+export function watchFriendName(uid: string, update: (name: string) => void, error: () => void) {
+  return onSnapshot(profile(uid), snapshot => update(snapshot.data()?.name ?? ''), error)
+}
+export function watchDeleted(id: string, update: (deleted: boolean) => void, error: () => void) {
+  return onSnapshot(retired(id), snapshot => update(snapshot.exists()), error)
+}
+export function watchInvitations(uid: string, update: (attempts: Invitation[]) => void, error: () => void, eventId?: string) {
+  const source = collection(db(), 'invitationAttempts')
+  const requests = eventId
+    ? query(source, where('host', '==', uid), where('eventId', '==', eventId))
+    : query(source, where('recipient', '==', uid))
+  return onSnapshot(requests, snapshot => {
+    update(snapshot.docs.map(item => ({ ...item.data(), id: item.id }) as Invitation)
+      .sort((a, b) => (b.createdAt?.toMillis() ?? Infinity) - (a.createdAt?.toMillis() ?? Infinity)))
+  }, error)
+}
+export function removeFriend(friend: Friendship) {
+  return runTransaction(db(), async tx => {
+    const ref = friendship(friend.id)
+    const snapshot = await tx.get(ref)
+    const current = snapshot.data()
+    if (current?.active && current.version === friend.version) {
+      tx.update(ref, { active: false, version: current.version + 1 })
+    }
+  })
+}
+export function sendInvitation(id: string, host: string, recipient: string) {
+  const pair = pairId(host, recipient)
+  const pointer = currentInvite(id, recipient)
+  const attempt = doc(collection(db(), 'invitationAttempts'))
+  return runTransaction(db(), async tx => {
+    const edge = (await tx.get(friendship(pair))).data()
+    const e = (await tx.get(event(id))).data()
+    const prior = (await tx.get(pointer)).data()
+    const previous = prior ? (await tx.get(attemptRef(prior.attempt))).data() : undefined
+    const hostRecord = (await tx.get(member(id, host))).data()
+    if (!edge?.active || !e || !hostRecord) throw new Error('invitation')
+    if (previous?.status === 'pending' && previous.version === edge.version) return
+    tx.set(attempt, {
+      eventId: id, host, recipient, pair, version: edge.version, title: e.name, hostName: hostRecord.name,
+      status: 'pending', createdAt: serverTimestamp(),
+    })
+    tx.set(pointer, { attempt: attempt.id })
+  })
+}
+export function declineInvitation(attempt: Invitation) {
+  return updateDoc(attemptRef(attempt.id), { status: 'declined', resolvedAt: serverTimestamp() })
+}
+export function acceptInvitation(attempt: Invitation, u: User) {
+  return admit(attempt.eventId, attempt.host, '', u, attempt.id)
 }
 
 type Action = 'start' | 'reveal' | 'advance' | 'activate' | 'leave' | 'remove' | 'restore' | 'category' | 'details' | 'skipCategory' | 'removeCategory'

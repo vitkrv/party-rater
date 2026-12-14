@@ -1,6 +1,6 @@
 # Party Rater
 
-A mobile-first app for rating a shared experience. Friends use a Google account and an invitation link. The creator runs live voting and everybody can revisit the event, revise their scores, and leave one optional comment.
+A mobile-first app for rating a shared experience. Guests sign in with Google and join using a short link or accept an invitation from the notification center. Hosts and guests become friends when a guest joins, so they can invite each other directly to future events. The creator runs live voting and everybody can revisit the event, revise their scores, and leave one optional comment.
 
 ## Run locally
 

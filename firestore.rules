@@ -3,6 +3,9 @@ rules_version = '2';
 // and skipped IDs. A follow-up assessmentId is its first new category ID.
 // Only the host starts a round. Votes remain owned by individual members.
 // removedCustomIds preserves retired IDs for vote cleanup and prevents reuse.
+// inviteCodes reserves short links permanently. The event keeps its code private.
+// A friendship is shared by two users. Its version retires old direct invitations.
+// Each recipient pointer selects the current attempt. Attempts retain their outcomes.
 service cloud.firestore {
   match /databases/{database}/documents {
     function signed() { return request.auth != null; }
@@ -11,7 +14,12 @@ service cloud.firestore {
     function personPath(id, uid) { return /databases/$(database)/documents/events/$(id)/people/$(uid); }
     function votePath(id, cid, uid) { return /databases/$(database)/documents/events/$(id)/categories/$(cid)/votes/$(uid); }
     function proofPath(id, uid) { return /databases/$(database)/documents/events/$(id)/proofs/$(uid); }
-    function invitePath(id) { return /databases/$(database)/documents/events/$(id)/private/invite; }
+    function invitePath(id) { return /databases/$(database)/documents/events/$(id)/private/code; }
+    function codePath(code) { return /databases/$(database)/documents/inviteCodes/$(code); }
+    function pairId(a, b) { return a < b ? a + '~' + b : b + '~' + a; }
+    function pairPath(id) { return /databases/$(database)/documents/friendships/$(id); }
+    function pointerPath(id, uid) { return /databases/$(database)/documents/events/$(id)/invitations/$(uid); }
+    function attemptPath(id) { return /databases/$(database)/documents/invitationAttempts/$(id); }
     function eventData(id) { return get(eventPath(id)).data; }
     function deleting(e) { return e.get('deleting', false) == true; }
     function allowed(e) { return signed() && me() in e.members && !deleting(e); }
@@ -24,7 +32,21 @@ service cloud.firestore {
         && e.link is string && e.link.size() <= 2048 && (e.link == '' || e.link.matches('https?://.+'))
         && e.tags is list && e.tags.size() <= 6 && e.tags.hasOnly(['restaurant', 'cafe', 'sport', 'outdoors', 'culture', 'other']);
     }
-    function validInvite(t) { return t is string && t.matches('[0-9a-f]{48}'); }
+    function validInvite(code) { return code is string && code.matches('[A-Za-z0-9]{6}'); }
+    function friendVersion(a) {
+      let edge = get(pairPath(a.pair)).data;
+      return edge.active && edge.version == a.version;
+    }
+    function currentPending(id, uid, attempt) {
+      let a = get(attemptPath(attempt)).data;
+      return a.eventId == id && a.recipient == uid && a.status == 'pending' && friendVersion(a);
+    }
+    function resolvesPending(id, attempt) {
+      let ptr = pointerPath(id, me());
+      return exists(ptr) && currentPending(id, me(), get(ptr).data.attempt)
+        ? attempt == get(ptr).data.attempt && getAfter(attemptPath(attempt)).data.status == 'accepted'
+        : attempt == '';
+    }
     function validDisplayName(name) {
       return name is string && name.size() <= 100 && name.matches('.*\\S.*');
     }
@@ -44,8 +66,9 @@ service cloud.firestore {
     function join(id, old, next, fields) {
       return signed() && !(me() in old.members) && !(me() in old.blocked) && old.members.size() < 20
         && fields.hasOnly(['members']) && next.members == old.members.concat([me()])
-        && getAfter(proofPath(id, me())).data.token == get(invitePath(id)).data.token
-        && existsAfter(personPath(id, me()));
+        && existsAfter(proofPath(id, me())) && !exists(proofPath(id, me()))
+        && existsAfter(personPath(id, me()))
+        && getAfter(pairPath(pairId(old.host, me()))).data.active;
     }
     function activeChange(id, old, next, fields) {
       return allowed(old) && fields.hasOnly(['active','ready'])
@@ -149,7 +172,7 @@ service cloud.firestore {
       let next = request.resource.data;
       let fields = next.diff(old).affectedKeys();
       return !deleting(old) && (fields.hasAny(['deleting'])
-        ? host(old) && fields.hasOnly(['deleting']) && deleting(next)
+        ? host(old) && fields.hasOnly(['deleting']) && deleting(next) && existsAfter(deletedPath(id))
         : fields.hasAny(['updatedAt']) ? (host(old) && next.updatedAt == request.time
           && (fields.hasAny(['blocked']) ? (next.blocked.size() > old.blocked.size()
               ? remove(old, next, fields) : restore(id, old, next, fields))
@@ -189,7 +212,7 @@ service cloud.firestore {
       // History queries still use the membership index. The client hides events being deleted from guests.
       allow list: if signed() && me() in resource.data.members;
       allow create: if signed() && validCreated(request.resource.data)
-        && !existsAfter(deletedPath(id)) && existsAfter(personPath(id, me())) && existsAfter(invitePath(id));
+        && !existsAfter(deletedPath(id)) && existsAfter(personPath(id, me()));
       allow update: if signed() && validEventUpdate(id);
       allow delete: if deletingHost(resource.data) && existsAfter(deletedPath(id));
 
@@ -209,18 +232,43 @@ service cloud.firestore {
           && existsAfter(votePath(id, request.resource.data.last, uid))));
         allow delete: if deletingHost(eventData(id));
       }
-      match /private/invite {
-        allow get: if host(eventData(id)) && !deleting(eventData(id));
+      match /private/code {
+        allow get: if host(eventData(id));
         allow create: if host(getAfter(eventPath(id)).data)
           && !deleting(getAfter(eventPath(id)).data)
-          && request.resource.data.keys().hasOnly(['token']) && validInvite(request.resource.data.token);
+          && request.resource.data.keys().hasOnly(['code']) && validInvite(request.resource.data.code)
+          && getAfter(codePath(request.resource.data.code)).data.eventId == id;
+        allow delete: if deletingHost(eventData(id));
+      }
+      // Remove obsolete token data when deleting an event created before short links.
+      match /private/invite {
         allow delete: if deletingHost(eventData(id));
       }
       match /proofs/{uid} {
-        allow create: if signed() && uid == me() && allowed(getAfter(eventPath(id)).data)
-          && request.resource.data.keys().hasOnly(['token']) && validInvite(request.resource.data.token)
-          && request.resource.data.token == get(invitePath(id)).data.token;
+        function validProof() {
+          let proof = request.resource.data;
+          return proof.keys().hasOnly(['code', 'attempt']) && proof.attempt is string
+            && (proof.code == '' ? proof.attempt != ''
+              : validInvite(proof.code) && get(codePath(proof.code)).data.eventId == id)
+            && resolvesPending(id, proof.attempt);
+        }
+        allow create: if signed() && uid == me() && !(uid in eventData(id).members)
+          && allowed(getAfter(eventPath(id)).data) && validProof();
         allow delete: if deletingHost(eventData(id));
+      }
+      match /invitations/{uid} {
+        function validPointer() {
+          let pointer = request.resource.data;
+          let a = getAfter(attemptPath(pointer.attempt)).data;
+          let e = eventData(id);
+          return host(e) && !deleting(e) && pointer.keys().hasOnly(['attempt'])
+            && a.eventId == id && a.recipient == uid && a.host == me()
+            && a.status == 'pending' && a.createdAt == request.time;
+        }
+        allow get: if signed() && (me() == uid || host(eventData(id)));
+        allow list, delete: if deletingHost(eventData(id));
+        allow create: if validPointer();
+        allow update: if validPointer() && !currentPending(id, uid, resource.data.attempt);
       }
       match /categories/{cid}/votes/{uid} {
         function voteVisible(e) { return allowed(e) && cid in e.order && !(cid in e.get('skipped', [])); }
@@ -252,9 +300,82 @@ service cloud.firestore {
       allow get: if signed() && me() == uid;
       allow create, update: if signed() && me() == uid && validPreferences(request.resource.data);
     }
+    match /inviteCodes/{code} {
+      function validPreview(data) {
+        let e = getAfter(eventPath(data.eventId)).data;
+        return data.keys().hasOnly(['eventId', 'host', 'title', 'hostName'])
+          && data.keys().hasAll(['title', 'hostName'])
+          && host(e) && !deleting(e) && data.host == me()
+          && data.title == e.name
+          && data.hostName == getAfter(personPath(data.eventId, me())).data.name;
+      }
+      allow get: if signed() && validInvite(code);
+      allow create: if signed() && validInvite(code)
+        && validPreview(request.resource.data)
+        && getAfter(invitePath(request.resource.data.eventId)).data.code == code;
+      allow update: if signed()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['title', 'hostName'])
+        && (validPreview(request.resource.data)
+          || (request.resource.data.keys().hasOnly(['eventId', 'host'])
+            && deletingHost(getAfter(eventPath(resource.data.eventId)).data)));
+    }
+    match /friendships/{pair} {
+      function joinedForFriendship(edge) {
+        let old = eventData(edge.eventId);
+        return !(me() in old.members) && allowed(getAfter(eventPath(edge.eventId)).data)
+          && existsAfter(proofPath(edge.eventId, me()))
+          && edge.users.size() == 2 && edge.users.hasAll([old.host, me()])
+          && old.host != me() && pair == pairId(old.host, me());
+      }
+      allow get: if signed() && me() in pair.split('~');
+      allow list: if signed() && me() in resource.data.users;
+      allow create: if signed() && request.resource.data.keys().hasOnly(['users', 'active', 'version', 'eventId'])
+        && request.resource.data.active == true && request.resource.data.version == 1
+        && joinedForFriendship(request.resource.data);
+      allow update: if signed() && me() in resource.data.users
+        && (resource.data.active && request.resource.data.active == false
+          && request.resource.data.version == resource.data.version + 1
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['active', 'version'])
+        || !resource.data.active && request.resource.data.active == true
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['active', 'eventId'])
+          && joinedForFriendship(request.resource.data));
+    }
+    match /friendProfiles/{uid} {
+      allow get: if signed() && (uid == me() || get(pairPath(pairId(uid, me()))).data.active);
+      allow create, update: if signed() && uid == me()
+        && request.resource.data.keys().hasOnly(['name']) && validDisplayName(request.resource.data.name);
+    }
+    match /invitationAttempts/{attempt} {
+      function validAttempt(a) {
+        let e = eventData(a.eventId);
+        return host(e) && !deleting(e) && a.host == me() && a.recipient != me()
+          && !(a.recipient in e.members) && !(a.recipient in e.blocked)
+          && e.members.size() < 20 && a.title == e.name
+          && a.hostName == get(personPath(a.eventId, me())).data.name
+          && a.pair == pairId(me(), a.recipient) && friendVersion(a)
+          && getAfter(pointerPath(a.eventId, a.recipient)).data.attempt == attempt;
+      }
+      function validResolution(a, next) {
+        return me() == a.recipient && a.status == 'pending'
+          && next.diff(a).affectedKeys().hasOnly(['status', 'resolvedAt'])
+          && next.resolvedAt == request.time && friendVersion(a)
+          && !existsAfter(deletedPath(a.eventId))
+          && get(pointerPath(a.eventId, a.recipient)).data.attempt == attempt
+          && (next.status == 'declined' || next.status == 'accepted'
+            && !(me() in eventData(a.eventId).members) && allowed(getAfter(eventPath(a.eventId)).data)
+            && getAfter(proofPath(a.eventId, me())).data.attempt == attempt);
+      }
+      allow read: if signed() && (resource.data.host == me() || resource.data.recipient == me());
+      allow create: if signed()
+        && request.resource.data.keys().hasOnly(['eventId','host','recipient','pair','version','title','hostName','status','createdAt'])
+        && request.resource.data.status == 'pending' && request.resource.data.createdAt == request.time
+        && validAttempt(request.resource.data);
+      allow update: if signed() && validResolution(resource.data, request.resource.data);
+    }
     // Reserve deleted IDs without retaining event or participant data.
     match /deletedEvents/{id} {
-      allow create: if deletingHost(eventData(id)) && !existsAfter(eventPath(id))
+      allow get: if signed();
+      allow create: if deletingHost(getAfter(eventPath(id)).data)
         && request.resource.data.keys().hasOnly(['deletedAt'])
         && request.resource.data.deletedAt == request.time;
     }

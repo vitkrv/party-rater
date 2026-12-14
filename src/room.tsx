@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import type { User } from 'firebase/auth'
-import { changeEvent, copyInvite, deleteEvent, removeComment, saveComment, saveVote, watchComments, watchEvent, watchPeople, watchVotes } from './data'
+import { changeEvent, deleteEvent, removeComment, saveComment, saveVote, watchComments, watchEvent, watchPeople, watchVotes } from './data'
+import { InviteControl } from './invitations'
 import { dateOf, forget, forgetEvent, read, save, type SavedEvent } from './cache'
 import { average, canReveal, characterCount, eventRating, missedCategories, nextCategory, ratedCategories,
   type EventData, type Member, type Note, type Vote } from './domain'
@@ -10,7 +11,7 @@ import { Icon } from './icons'
 import { PrizeConfetti } from './PrizeConfetti'
 
 const categoryName = (e: EventData, id: string, t: Translate) => e.labels[id] ?? localized(id, t)
-const SCORE_SAVE_DELAY_MS = 1500
+const SCORE_SAVE_DELAY_MS = 500
 type RoomProps = {
   id: string; user: User; online: boolean; t: Translate; lang: Lang; onDeleted: () => void;
   assessmentOpen: boolean; autoOpenAssessment: boolean; dismissedAssessment?: string
@@ -103,8 +104,6 @@ function LiveRoom({ id, event: e, deleteButton, user, t, lang, assessmentOpen, o
   const cancelSkip = useRef<HTMLButtonElement>(null)
   const [skipId, setSkipId] = useState<string>()
   const [skipError, setSkipError] = useState(false)
-  const [invite, setInvite] = useState('')
-  const [copied, setCopied] = useState(false)
   const host = e.host === user.uid
   const active = e.active.includes(user.uid)
   const done = people?.[user.uid]?.done
@@ -140,11 +139,6 @@ function LiveRoom({ id, event: e, deleteButton, user, t, lang, assessmentOpen, o
   }, [inAssessment, catchingUp, revealedVotes, e.current, e.active])
   useEffect(() => watchPeople(id, setPeople), [id])
   useEffect(() => watchComments(id, setNotes), [id])
-  useEffect(() => {
-    if (!copied) return
-    const timer = window.setTimeout(() => setCopied(false), 3000)
-    return () => window.clearTimeout(timer)
-  }, [copied])
   useEffect(() => {
     const visible = listenIds ? listenIds.split('|') : []
     const groups = new Set(groupIds.split('|'))
@@ -344,11 +338,6 @@ function LiveRoom({ id, event: e, deleteButton, user, t, lang, assessmentOpen, o
     </section>
     {notes && <Comments notes={notes} people={people} t={t} lang={lang}/>}
     <div className="event-actions" role="group" aria-label={t('eventActions')}>
-      {copied && <p className="notice invite-feedback" role="status">{t('copied')}</p>}
-      {invite && <div className="row notice invite-feedback">
-        <input aria-label={t('invite')} readOnly value={invite} onFocus={ev => ev.target.select()}/>
-        <button className="icon-button" aria-label={t('closeRating')} onClick={() => setInvite('')}><Icon name="close"/></button>
-      </div>}
       {host && <>
         <button className="icon-button" aria-label={t('edit')} title={t('edit')} aria-haspopup="dialog"
           disabled={busy} onClick={() => {
@@ -356,12 +345,7 @@ function LiveRoom({ id, event: e, deleteButton, user, t, lang, assessmentOpen, o
             setEditing(true)
             editDialog.current?.showModal()
           }}><Icon name="edit"/></button>
-        <button className="icon-button" aria-label={t('invite')} title={t('invite')} disabled={busy}
-          onClick={() => void run(async () => {
-            setInvite(''); setCopied(false)
-            const url = await copyInvite(id)
-            try { await navigator.clipboard.writeText(url); setCopied(true) } catch { setInvite(url) }
-          })}><Icon name="invite"/></button>
+        <InviteControl user={user} id={id} members={e.members} disabled={busy} t={t}/>
       </>}
       {(live || (host && (e.phase === 'lobby' || next))) && <button className="primary icon-button assessment-launch"
         aria-label={t(live ? 'openAssessment' : 'start')} title={t(live ? 'openAssessment' : 'start')}

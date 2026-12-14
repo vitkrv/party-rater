@@ -1,6 +1,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { average, overall, canReveal, nextCategory, missedCategories, eventRating, characterCount, safeLink, validScore } from '../src/domain.ts'
+import { average, overall, canReveal, defaults, nextCategory, missedCategories, eventRating, characterCount, safeLink, validScore } from '../src/domain.ts'
+import { localized, translator } from '../src/i18n.ts'
+
+test('default categories keep their stored IDs and use the new labels in order', () => {
+  assert.deepEqual(defaults, ['food', 'atmosphere', 'enjoyment'])
+  assert.deepEqual(defaults.map(id => localized(id, translator('en'))), ['Food quality/taste', 'Service', 'Enjoyment'])
+  assert.deepEqual(defaults.map(id => localized(id, translator('uk'))), ['Якість/смак їжі', 'Обслуговування', 'Задоволення'])
+})
+
 test('equal category weights include zero and omit unrated categories', () => {
   const atmosphere = [{score: 8}, {score: 10}]
   assert.equal(overall([atmosphere, [{score: 4}], []]), 6.5)

@@ -1,4 +1,5 @@
-export const defaults = ['atmosphere', 'enjoyment', 'food'] as const
+// Service keeps the original category ID so existing events retain their votes.
+export const defaults = ['food', 'atmosphere', 'enjoyment'] as const
 export const tags = ['restaurant', 'cafe', 'sport', 'outdoors', 'culture', 'other'] as const
 export type Details = { name: string; link: string; tags: string[] }
 export type EventData = Details & {

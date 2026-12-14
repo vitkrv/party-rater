@@ -1,10 +1,13 @@
-export function Icon({ name }: { name: 'profile' | 'edit' | 'plus' | 'close' | 'invite' | 'play' | 'trash' | 'addComment' | 'editComment' | 'back' }) {
+export function Icon({ name }: { name: 'profile' | 'edit' | 'plus' | 'close' | 'check' | 'invite' | 'play' | 'trash' | 'addComment' | 'editComment' | 'back' | 'bell' | 'friends' }) {
   return <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor"
     strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
     {name === 'profile' && <><circle cx="12" cy="8" r="3.25"/><path d="M5 20v-1a7 7 0 0 1 14 0v1z"/></>}
+    {name === 'bell' && <path d="M4 17h16l-2-3V9a6 6 0 0 0-12 0v5zm6 3a2 2 0 0 0 4 0"/>}
+    {name === 'friends' && <><circle cx="9" cy="8" r="3"/><path d="M2 20v-1a7 7 0 0 1 14 0v1m0-15a3 3 0 0 1 0 6m3 3a5 5 0 0 1 3 5v1"/></>}
     {name === 'edit' && <><path d="m4 16-1 5 5-1L20 8l-4-4z"/><path d="m14 6 4 4"/></>}
     {name === 'plus' && <path d="M12 4v16M4 12h16"/>}
     {name === 'close' && <path d="m6 6 12 12M18 6 6 18"/>}
+    {name === 'check' && <path d="m5 13 4 4L19 7" strokeWidth="2.8"/>}
     {name === 'back' && <path d="M20 12H4m7-7-7 7 7 7"/>}
     {name === 'invite' && <><circle cx="9" cy="7" r="3.5"/><path d="M2 20a7 7 0 0 1 14 0M19 8v6m-3-3h6"/></>}
     {name === 'play' && <path d="M7 4v16l13-8z" fill="currentColor"/>}

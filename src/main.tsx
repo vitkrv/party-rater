@@ -1,12 +1,13 @@
-import { StrictMode, useEffect, useLayoutEffect, useState, type ReactNode } from 'react'
+import { Fragment, StrictMode, useEffect, useLayoutEffect, useState, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { getRedirectResult, onAuthStateChanged, signOut, type User } from 'firebase/auth'
-import { auth, createEvent, fetchEventRating, joinEvent, login, saveDisplayName, saveTheme, usesPopupLogin,
+import { auth, createEvent, fetchEventRating, getLinkInvitation, joinEvent, login, saveDisplayName, saveTheme, shortCode, usesPopupLogin,
   validateCachedAccess, watchHistory, watchPreferences, type Preferences } from './data'
 import { type EventData } from './domain'
-import { forget, forgetEvent, read, save, savedEventIds, setTrusted, trusted } from './cache'
+import { dateOf, forget, forgetEvent, read, save, savedEventIds, setTrusted, trusted } from './cache'
 import { formatEventScore, localized, translator, type Key, type Lang, type Translate } from './i18n'
 import { EventRoom } from './room'
+import { FriendsPage, NotificationBell, NotificationsPage, NotificationsProvider } from './invitations'
 import { Card, DetailsForm, EventDate } from './controls'
 import { Icon } from './icons'
 import { Logo, updateFavicon } from './Logo'
@@ -174,7 +175,7 @@ function App() {
   const profileVisible = profileOpen && Boolean(user)
   let content: ReactNode
   if (user === undefined) content = <p role="status">{t('loading')}</p>
-  else if (!user) content = <Card className="hero">
+  else if (!user) content = <Card className={page === 'join' && shortCode.test(id) ? 'hero invite-screen' : 'hero'}>
     <Logo size={144}/>
     <h1>{t('tagline')}</h1><p>{page === 'join' ? t('invited') : t('intro')}</p>
     {auth ? <button className="primary" disabled={!online || signing} onClick={async () => {
@@ -203,7 +204,13 @@ function App() {
         if (location.pathname === '/new') navigate('/event/' + eventId, null, true)
       }}/>
   </Card>
-  else if (page === 'join' && validId.test(id ?? '')) content = <Join key={id} id={id} user={user} online={online} t={t}/>
+  else if ((profileFrom ?? route) === '/join/' + id && shortCode.test(id)) {
+    content = <Join key={id} code={id} user={user} online={online} t={t}/>
+  }
+  else if (page === 'friends') content = <FriendsPage uid={user.uid} online={online} t={t}/>
+  else if (page === 'notifications') content = <NotificationsPage user={user} online={online} t={t} onJoined={id => {
+    if (location.pathname === '/notifications') navigate('/event/' + id)
+  }}/>
   else if (page === 'event' && validId.test(id ?? '')) content = <EventRoom key={user.uid + id} id={id} user={user} online={online} t={t} lang={lang}
     assessmentOpen={eventView === 'assessment'} autoOpenAssessment={!profileVisible}
     dismissedAssessment={history.state?.assessmentDismissed}
@@ -212,20 +219,26 @@ function App() {
     onDeleted={() => { if (location.pathname === '/event/' + id) navigate('/', null, true) }}/>
   else if (page) content = <Card><p>{t('unavailable')}</p><button onClick={() => navigate('/')}>{t('home')}</button></Card>
   else content = <History key={user.uid} user={user} online={online} t={t} lang={lang}/>
-  return <div className="app">
+  return <NotificationsProvider key={uid} uid={uid}><div className="app">
     <header className="header"><a href="/" onClick={e => { e.preventDefault(); navigate('/') }}><Logo size={37}/>Party Rater</a>
-      {user && <button className="ghost icon-button" aria-label={t('profile')} title={t('profile')} aria-expanded={profileOpen}
+      {user && <nav className="header-actions">
+        <button className="ghost icon-button" aria-label={t('friends')} title={t('friends')}
+          aria-current={route === '/friends' ? 'page' : undefined} onClick={() => navigate('/friends')}><Icon name="friends"/></button>
+        <NotificationBell current={route === '/notifications'} t={t}
+          onOpen={() => { if (route !== '/notifications') navigate('/notifications') }}/>
+        <button className="ghost icon-button" aria-label={t('profile')} title={t('profile')} aria-expanded={profileOpen}
         onClick={() => {
           if (!profileOpen) navigate('/profile', { profileFrom: route })
           else if (profileFrom) history.back()
           else navigate('/', null, true)
-        }}><Icon name="profile"/></button>}</header>
+        }}><Icon name="profile"/></button>
+      </nav>}</header>
     {!online && <p className="offline" role="status">{t('offline')}</p>}
     {(!profileVisible || profileFrom) && <main key={user?.uid ?? 'guest'} hidden={profileVisible}>{content}</main>}
     {profileVisible && user && <main key={'profile:' + user.uid}><Profile user={user} lang={lang} setLang={setLang}
       theme={theme} displayName={displayName} online={online} t={t}/></main>}
     <Install t={t}/>
-  </div>
+  </div></NotificationsProvider>
 }
 
 function Profile({ user, lang, setLang, theme, displayName, online, t }: {
@@ -297,13 +310,20 @@ function History({ user, online, t, lang }: { user: User; online: boolean; t: Tr
     }, () => setError(true))
   }, [user.uid, online, size])
   const data = online ? events ?? [] : read<EventData[]>(user.uid, 'history') ?? []
+  const monthFormatter = new Intl.DateTimeFormat(lang === 'uk' ? 'uk-UA' : 'en-US', { month: 'long', year: 'numeric' })
+  const entries = data.map(event => {
+    const created = dateOf(event.createdAt)
+    return { event, month: created ? monthFormatter.format(created) : undefined }
+  })
   return <>
     <h1>{t('history')}</h1>
     {error && <p role="alert">{t('failed')}</p>}
     {!events && !error && <p role="status">{t(online ? 'loading' : 'missingOffline')}</p>}
     {events && !data.length && <Card><p>{t('empty')}</p></Card>}
-    <div className="event-list">{data.map(event =>
-      <HistoryEntry key={event.id} event={event} uid={user.uid} online={online} t={t} lang={lang}/>)}</div>
+    <div className="event-list">{entries.map(({ event, month }, index) => <Fragment key={event.id}>
+      {month && month !== entries[index - 1]?.month && <h2 className="history-month">{month}</h2>}
+      <HistoryEntry event={event} uid={user.uid} online={online} t={t} lang={lang}/>
+    </Fragment>)}</div>
     {online && more && <button onClick={() => setSize(size + 15)}>{t('more')}</button>}
     <div className="history-action"><button className="primary icon-button new-event-button" aria-label={t('newEvent')}
       title={t('newEvent')} disabled={!online} onClick={() => navigate('/new', { fromHistory: true })}><Icon name="plus"/></button></div>
@@ -335,20 +355,39 @@ function HistoryEntry({ event, uid, online, t, lang }: { event: EventData; uid: 
   </button>
 }
 
-function Join({ id, user, online, t }: { id: string; user: User; online: boolean; t: Translate }) {
+function Join({ code, user, online, t }: { code: string; user: User; online: boolean; t: Translate }) {
   const [busy, setBusy] = useState(false)
   const [failed, setFailed] = useState(false)
-  return <Card><h1>{t('invited')}</h1>{failed && <p role="alert">{t('joinError')}</p>}
-    <button className="primary" disabled={!online || busy} onClick={async () => {
+  const [preview, setPreview] = useState<Awaited<ReturnType<typeof getLinkInvitation>>>()
+  const [previewError, setPreviewError] = useState(false)
+  useEffect(() => {
+    if (!online) return
+    let active = true
+    void getLinkInvitation(code).then(details => {
+      if (!active) return
+      setPreview(details)
+      setPreviewError(false)
+    }, () => { if (active) setPreviewError(true) })
+    return () => { active = false }
+  }, [code, online])
+  return <Card className="invite-screen invite-reveal">
+    <div className="invite-emblem"><Icon name="invite"/></div>
+    {preview?.title ? <>
+      <h1>{preview.title}</h1>
+      {preview.hostName && <p className="invite-host">{t('invitedBy')} <strong>{preview.hostName}</strong></p>}
+    </> : <h1>{t('invited')}</h1>}
+    {(failed || preview === null) && <p role="alert">{t('joinError')}</p>}
+    {preview === undefined && online && !previewError && <p role="status">{t('loading')}</p>}
+    <button className="primary invite-accept" disabled={!online || busy || preview === null || (!preview && !previewError)} onClick={async () => {
       setBusy(true); setFailed(false)
       try {
-        await joinEvent(id, location.hash.slice(1), user)
-        if (location.pathname === '/join/' + id) {
+        const id = await joinEvent(code, user)
+        if (location.pathname === '/join/' + code) {
           history.replaceState(null, '', '/event/' + id)
           dispatchEvent(new PopStateEvent('popstate'))
         }
       } catch { setFailed(true) } finally { setBusy(false) }
-    }}>{t('join')}</button>
+    }}>{t('acceptEventInvite')}</button>
   </Card>
 }
 

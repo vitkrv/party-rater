@@ -5,7 +5,7 @@ import { assertFails, assertSucceeds, initializeTestEnvironment } from '@firebas
 import { arrayUnion, collection, deleteDoc, doc, getDoc, getDocs, serverTimestamp, setDoc, updateDoc, writeBatch } from 'firebase/firestore'
 
 const projectId = 'demo-party-rater'
-const token = 'abc123'.repeat(8)
+const code = 'aBc123'
 const category = 'atmosphere'
 let testEnv
 const db = uid => testEnv.authenticatedContext(uid).firestore()
@@ -29,16 +29,25 @@ beforeEach(async () => {
   const host = db('host')
   const batch = writeBatch(host)
   batch.set(event(host), base)
-  batch.set(sub(host, 'private', 'invite'), { token })
+  batch.set(sub(host, 'private', 'code'), { code })
+  batch.set(doc(host, 'inviteCodes', code), { eventId: 'dinner', host: 'host', title: base.name, hostName: person.name })
   batch.set(sub(host, 'people', 'host'), person)
   await assertSucceeds(batch.commit())
 })
-async function join(uid, secret = token) {
+async function join(uid, secret = code) {
   const d = db(uid)
   const batch = writeBatch(d)
-  batch.set(sub(d, 'proofs', uid), { token: secret })
+  batch.set(sub(d, 'proofs', uid), { code: secret, attempt: '' })
   batch.set(sub(d, 'people', uid), person)
   batch.update(event(d), { members: arrayUnion(uid) })
+  const users = [uid, 'host'].sort()
+  batch.set(doc(d, 'friendships', users.join('~')), { users, active: true, version: 1, eventId: 'dinner' })
+  return batch.commit()
+}
+function beginDeletion(d) {
+  const batch = writeBatch(d)
+  batch.update(event(d), { deleting: true })
+  batch.set(doc(d, 'deletedEvents', 'dinner'), { deletedAt: serverTimestamp() })
   return batch.commit()
 }
 async function start() {
@@ -158,21 +167,17 @@ test('only the host can freeze and delete an event and its private data', async 
   await assertFails(updateDoc(event(friend), { deleting: true }))
   await assertFails(deleteDoc(event(host)))
   await assertFails(deleteDoc(vote(host, 'friend')))
-  await assertSucceeds(updateDoc(event(host), { deleting: true }))
+  await assertSucceeds(beginDeletion(host))
   await assertFails(getDoc(vote(host, 'friend')))
   await assertFails(deleteDoc(vote(friend, 'friend')))
   await assertFails(setDoc(vote(friend, 'friend'), { score: 9 }))
   await assertFails(join('late'))
-  await assertFails(deleteDoc(event(host)))
-
-  const mark = d => doc(d, 'deletedEvents', 'dinner')
   const children = d => [vote(d, 'friend'), note(d, 'friend'), sub(d, 'people', 'host'),
-    sub(d, 'people', 'friend'), sub(d, 'private', 'invite'), sub(d, 'proofs', 'friend')]
+    sub(d, 'people', 'friend'), sub(d, 'private', 'code'), sub(d, 'proofs', 'friend')]
   const cleanup = writeBatch(host)
   children(host).forEach(ref => cleanup.delete(ref))
   await assertSucceeds(cleanup.commit())
   const final = writeBatch(host)
-  final.set(mark(host), { deletedAt: serverTimestamp() })
   final.delete(event(host))
   await assertSucceeds(final.commit())
 
@@ -183,7 +188,6 @@ test('only the host can freeze and delete an event and its private data', async 
   const reopen = writeBatch(host)
   reopen.set(event(host), base)
   reopen.set(sub(host, 'people', 'host'), person)
-  reopen.set(sub(host, 'private', 'invite'), { token })
   await assertFails(reopen.commit())
 })
 
@@ -196,8 +200,79 @@ test('event creation time matches the server and stays immutable', async () => {
   assert.ok((await getDoc(event(host))).data().createdAt.isEqual(initial.createdAt))
 })
 
+test('a signed-in invitee can read only the invitation preview before joining', async () => {
+  const link = d => doc(d, 'inviteCodes', code)
+  const guest = db('guest')
+  const host = db('host')
+  await assertFails(getDoc(link(testEnv.unauthenticatedContext().firestore())))
+  assert.deepEqual((await assertSucceeds(getDoc(link(guest)))).data(), {
+    eventId: 'dinner', host: 'host', title: 'Dinner', hostName: 'Tester',
+  })
+  await assertFails(getDoc(event(guest)))
+  await assertFails(updateDoc(link(guest), { title: 'Fake event' }))
+  await assertFails(updateDoc(link(host), { title: 'Fake event' }))
+  await assertSucceeds(updateDoc(event(host), { name: 'New title', updatedAt: serverTimestamp() }))
+  await assertSucceeds(updateDoc(link(host), { title: 'New title' }))
+})
+
+test('direct invitations require a current friendship and preserve outcomes on reinvite', async () => {
+  const host = db('host')
+  const friend = db('friend')
+  const outsider = db('outsider')
+  const attempt = (d, id) => doc(d, 'invitationAttempts', id)
+  const pointer = d => doc(d, 'events', 'second', 'invitations', 'friend')
+  const edge = d => doc(d, 'friendships', 'friend~host')
+  const second = d => doc(d, 'events', 'second')
+  const send = id => {
+    const batch = writeBatch(host)
+    batch.set(attempt(host, id), {
+      eventId: 'second', host: 'host', recipient: 'friend', pair: 'friend~host', version: 1,
+      title: 'Dinner', hostName: 'Tester', status: 'pending', createdAt: serverTimestamp(),
+    })
+    batch.set(pointer(host), { attempt: id })
+    return batch.commit()
+  }
+  await assertFails(setDoc(edge(friend), {
+    users: ['friend', 'host'], active: true, version: 1, eventId: 'dinner',
+  }))
+  await assertSucceeds(join('friend'))
+  assert.ok((await getDoc(edge(host))).data().active)
+  await assertFails(getDoc(edge(outsider)))
+  await assertFails(getDocs(collection(friend, 'inviteCodes')))
+  await assertFails(setDoc(doc(host, 'inviteCodes', code), { eventId: 'second', host: 'host' }))
+
+  const create = writeBatch(host)
+  create.set(second(host), base)
+  create.set(doc(second(host), 'people', 'host'), person)
+  await assertSucceeds(create.commit())
+  await assertSucceeds(send('first'))
+  await assertFails(send('duplicate'))
+  await assertFails(getDoc(attempt(outsider, 'first')))
+  const decline = (d, id) => updateDoc(attempt(d, id), { status: 'declined', resolvedAt: serverTimestamp() })
+  await assertFails(decline(host, 'first'))
+  await assertSucceeds(decline(friend, 'first'))
+  await assertSucceeds(send('again'))
+  await assertFails(decline(friend, 'first'))
+
+  const admit = id => {
+    const batch = writeBatch(friend)
+    batch.set(doc(second(friend), 'proofs', 'friend'), { code: '', attempt: id })
+    batch.set(doc(second(friend), 'people', 'friend'), person)
+    batch.update(second(friend), { members: arrayUnion('friend') })
+    batch.update(attempt(friend, id), { status: 'accepted', resolvedAt: serverTimestamp() })
+    return batch.commit()
+  }
+  await assertFails(admit('first'))
+  await assertSucceeds(admit('again'))
+  assert.equal((await getDoc(attempt(friend, 'first'))).data().status, 'declined')
+  assert.equal((await getDoc(attempt(friend, 'again'))).data().status, 'accepted')
+  await assertSucceeds(updateDoc(edge(friend), { active: false, version: 2 }))
+  assert.equal((await getDoc(edge(host))).data().active, false)
+  assert.ok((await getDoc(second(friend))).exists())
+})
+
 test('invite, private round, reveal, catch-up and edit', async () => {
-  await assertFails(join('outsider', '0'.repeat(48)))
+  await assertFails(join('outsider', code.toLowerCase()))
   await assertSucceeds(join('friend'))
   await assertSucceeds(updateDoc(event(db('friend')), { active: arrayUnion('friend') }))
   await start()
@@ -296,7 +371,7 @@ test('20 participants complete 13 categories', async () => {
     }))
   }
   assert.equal((await getDoc(event(host))).data().phase, 'finished')
-  await assertSucceeds(updateDoc(event(host), { deleting: true }))
+  await assertSucceeds(beginDeletion(host))
   const ballots = order.flatMap(cid => users.map(uid => doc(event(host), 'categories', cid, 'votes', uid)))
   for (let offset = 0; offset < ballots.length; offset += 150) {
     const cleanup = writeBatch(host)

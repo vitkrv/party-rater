@@ -162,6 +162,63 @@ html:has(.edit-event:modal) { overflow: hidden; }
   font-variant-numeric: tabular-nums;
 }
 .event-score { flex: none; color: var(--score-gold); font-weight: 600; }
+.perfect-score {
+  position: relative;
+  isolation: isolate;
+  color: #efadff;
+}
+.perfect-score > span {
+  background: linear-gradient(115deg, #b79aff, #e3adff 28%, #ff91da 50%, #ffe1f6 65%, #cc9aff 87%);
+  background-size: 175% 100%;
+  background-position: 50% 50%;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+.perfect-score::before, .perfect-score::after {
+  content: '';
+  position: absolute;
+  pointer-events: none;
+}
+.perfect-score::before {
+  z-index: -1;
+  inset: 0;
+  margin: auto;
+  width: .94em;
+  height: .94em;
+  transform: rotate(45deg);
+  background: linear-gradient(135deg, #9152ff, #fa4cb9);
+  filter: blur(.18em);
+  opacity: .32;
+}
+.perfect-score::after {
+  top: -.02em;
+  right: -.09em;
+  width: .21em;
+  height: .27em;
+  background: #ffe6ff;
+  clip-path: polygon(50% 0, 63% 36%, 100% 50%, 63% 64%, 50% 100%, 37% 64%, 0 50%, 37% 36%);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .perfect-score[data-visible] > span { animation: score-sheen 4s ease-in-out infinite alternate; }
+  .perfect-score[data-visible]::before { animation: diamond-glow 3s ease-in-out infinite alternate; }
+  .perfect-score[data-visible]::after { animation: diamond-spark 3s ease-in-out infinite alternate; }
+}
+@keyframes score-sheen {
+  from { background-position: 15% 50%; }
+  to { background-position: 85% 50%; }
+}
+@keyframes diamond-glow {
+  from { opacity: .22; scale: .94; }
+  to { opacity: .38; scale: 1.06; }
+}
+@keyframes diamond-spark {
+  from { opacity: .5; scale: .75; }
+  to { opacity: 1; scale: 1; }
+}
+@media (forced-colors: active) {
+  .perfect-score > span { -webkit-text-fill-color: currentColor; }
+  .perfect-score::before, .perfect-score::after { display: none; }
+}
 .ghost { background: transparent; }
 .icon-button { display: inline-grid; place-items: center; min-width: 44px; padding: 0; }
 dialog .icon-button { flex: none; width: 44px; height: 44px; }

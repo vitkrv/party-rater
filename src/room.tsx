@@ -5,8 +5,8 @@ import { InviteControl } from './invitations'
 import { dateOf, forget, forgetEvent, read, save, type SavedEvent } from './cache'
 import { average, canReveal, characterCount, eventRating, eventTypeOf, missedCategories, remainingCategories, ratedCategories,
   type EventData, type Member, type Note, type Vote } from './domain'
-import { formatEventScore, formatScore, localized, type Key, type Lang, type Translate } from './i18n'
-import { Card, DetailsForm, EventDate } from './controls'
+import { formatScore, localized, type Key, type Lang, type Translate } from './i18n'
+import { Card, DetailsForm, EventDate, EventScore } from './controls'
 import { Icon } from './icons'
 import { PrizeConfetti } from './PrizeConfetti'
 
@@ -399,9 +399,7 @@ function EventHeader({ event, score, t, lang }: {
   return <>
     <div className="event-summary">
       <div className="row event-title"><h1>{event.name}</h1>
-        {score !== null && <strong className="event-score" aria-label={t('overall') + ' ' + formatEventScore(score, lang)}>
-          {formatEventScore(score, lang)}
-        </strong>}
+        {score !== null && <EventScore score={score} lang={lang} t={t}/>}
       </div>
       <div className="event-meta">
         <EventDate value={event.createdAt} lang={lang} t={t}/>

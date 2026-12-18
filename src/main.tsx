@@ -5,10 +5,10 @@ import { auth, createEvent, fetchEventRating, getLinkInvitation, joinEvent, logi
   validateCachedAccess, watchHistory, watchPreferences, type Preferences } from './data'
 import { eventTypeOf, type EventData } from './domain'
 import { dateOf, forget, forgetEvent, read, save, savedEventIds, setTrusted, trusted } from './cache'
-import { formatEventScore, translator, type Key, type Lang, type Translate } from './i18n'
+import { translator, type Key, type Lang, type Translate } from './i18n'
 import { EventRoom } from './room'
 import { FriendsPage, NotificationBell, NotificationsPage, NotificationsProvider } from './invitations'
-import { Card, DetailsForm, EventDate } from './controls'
+import { Card, DetailsForm, EventDate, EventScore } from './controls'
 import { Icon } from './icons'
 import { Logo, updateFavicon } from './Logo'
 import { defaultTheme, resolveTheme, themeOptions, type ThemeId } from './themes'
@@ -361,9 +361,7 @@ function HistoryEntry({ event, uid, online, t, lang }: { event: EventData; uid: 
   return <button className="event-preview" onClick={() => navigate('/event/' + event.id)}>
     <span><strong>{event.name}</strong><EventDate value={event.createdAt} lang={lang} t={t}/>
     <span className="muted">{t(eventTypeOf(event.tags))}</span></span>
-    {rating === null ? <span aria-hidden="true">↗</span> : <span className="event-score" aria-label={t('overall') + ' ' + formatEventScore(rating, lang)}>
-      {formatEventScore(rating, lang)}
-    </span>}
+    {rating === null ? <span aria-hidden="true">↗</span> : <EventScore score={rating} lang={lang} t={t}/>}
   </button>
 }
 

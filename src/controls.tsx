@@ -1,6 +1,6 @@
-import { useState, type FormEvent, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { eventTypeOf, eventTypes, safeLink, suggestedCategories, type Details, type EventData } from './domain'
-import { localized, type Key, type Lang, type Translate } from './i18n'
+import { formatEventScore, localized, type Key, type Lang, type Translate } from './i18n'
 import { dateOf } from './cache'
 
 export function EventDate({ value, lang, t }: { value: EventData['createdAt']; lang: Lang; t: Translate }) {
@@ -8,6 +8,22 @@ export function EventDate({ value, lang, t }: { value: EventData['createdAt']; l
   return <small>{created ? <time dateTime={created.toISOString()}>
     {new Intl.DateTimeFormat(lang === 'uk' ? 'uk-UA' : 'en-US', { dateStyle: 'medium' }).format(created)}
   </time> : t('creationDateUnavailable')}</small>
+}
+
+export function EventScore({ score, lang, t }: { score: number; lang: Lang; t: Translate }) {
+  const label = formatEventScore(score, lang)
+  const perfect = score === 10
+  const ref = useRef<HTMLSpanElement>(null)
+  useEffect(() => {
+    const node = ref.current
+    if (!node || !perfect || !('IntersectionObserver' in window)) return
+    // Avoid repainting animated scores outside the visible history list.
+    const observer = new IntersectionObserver(([entry]) => node.toggleAttribute('data-visible', entry.isIntersecting))
+    observer.observe(node)
+    return () => observer.disconnect()
+  }, [perfect])
+  return <span ref={ref} className={perfect ? 'event-score perfect-score' : 'event-score'}
+    aria-label={t('overall') + ' ' + label}><span>{label}</span></span>
 }
 
 export function Card({ children, className = '' }: { children: ReactNode; className?: string }) {

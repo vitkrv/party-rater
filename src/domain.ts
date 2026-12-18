@@ -1,6 +1,19 @@
 // Service keeps the original category ID so existing events retain their votes.
 export const defaults = ['food', 'atmosphere', 'enjoyment'] as const
-export const tags = ['restaurant', 'cafe', 'sport', 'outdoors', 'culture', 'other'] as const
+export const eventTypes = ['restaurant', 'cafe', 'sport', 'outdoors', 'culture', 'other'] as const
+export type EventType = typeof eventTypes[number]
+// Older events may contain zero or several tags.
+export const eventTypeOf = (tags: string[]): EventType => eventTypes.find(type => type === tags[0]) ?? 'other'
+const suggestions: Record<EventType, string[]> = {
+  restaurant: ['meal', 'atmosphere', 'ambience'],
+  cafe: ['drinks', 'ambience', 'value'],
+  sport: ['gameplay', 'facilities', 'enjoyment'],
+  outdoors: ['location', 'activities', 'enjoyment'],
+  culture: ['performance', 'venue', 'experience'],
+  other: ['overallExperience'],
+}
+export const suggestedCategories = (type: EventType) => suggestions[type]
+export const builtIns = [...new Set([...defaults, ...Object.values(suggestions).flat()])]
 export type Details = { name: string; link: string; tags: string[] }
 export type EventData = Details & {
   id: string; host: string; members: string[]; active: string[]; blocked: string[];
@@ -22,9 +35,13 @@ export function eventRating(e: EventData, votes: Record<string, Vote[]>, readabl
   if (e.phase !== 'finished' || !categories.every(cid => readable.includes(cid) && Object.hasOwn(votes, cid))) return null
   return overall(categories.map(cid => votes[cid]))
 }
-export const nextCategory = (e: EventData) =>
-  [...e.priority, ...e.order].find(id => id !== e.current && !e.revealed.includes(id) &&
+export const remainingCategories = (e: EventData) =>
+  e.order.filter(id => id !== e.current && !e.revealed.includes(id) &&
     !e.scored.includes(id) && !e.skipped?.includes(id))
+export function nextCategory(e: EventData) {
+  const remaining = remainingCategories(e)
+  return e.priority.find(id => remaining.includes(id)) ?? remaining[0]
+}
 export const missedCategories = (e: EventData, done: string[]) =>
   (e.phase === 'finished' ? e.order : e.revealed).filter(id => !done.includes(id) && !e.skipped?.includes(id))
 

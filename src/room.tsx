@@ -3,7 +3,7 @@ import type { User } from 'firebase/auth'
 import { changeEvent, deleteEvent, removeComment, saveComment, saveVote, watchComments, watchEvent, watchPeople, watchVotes } from './data'
 import { InviteControl } from './invitations'
 import { dateOf, forget, forgetEvent, read, save, type SavedEvent } from './cache'
-import { average, canReveal, characterCount, eventRating, missedCategories, nextCategory, ratedCategories,
+import { average, canReveal, characterCount, eventRating, eventTypeOf, missedCategories, remainingCategories, ratedCategories,
   type EventData, type Member, type Note, type Vote } from './domain'
 import { formatEventScore, formatScore, localized, type Key, type Lang, type Translate } from './i18n'
 import { Card, DetailsForm, EventDate } from './controls'
@@ -23,6 +23,8 @@ export function EventRoom(props: RoomProps) {
   const { id, user, online, t, onDeleted, assessmentOpen, autoOpenAssessment, onAssessmentChange } = props
   const [e, setEvent] = useState<EventData>()
   const [failed, setFailed] = useState(false)
+  // Keep rejected votes in this account's event screen across reconnects, never in offline storage.
+  const [unsaved, setUnsaved] = useState<Record<string, number | undefined>>({})
   const [deleting, setDeleting] = useState(false)
   const [deleteFailed, setDeleteFailed] = useState(false)
   const deleteDialog = useRef<HTMLDialogElement>(null)
@@ -66,7 +68,8 @@ export function EventRoom(props: RoomProps) {
     }}><Icon name="trash"/></button>
   return <>
     {deleteFailed && <p role="alert">{t('deleteEventFailed')}</p>}
-    {e.deleting ? <Card><h1>{e.name}</h1>{deleteButton}</Card> : <LiveRoom {...props} event={e} deleteButton={deleteButton}/>}
+    {e.deleting ? <Card><h1>{e.name}</h1>{deleteButton}</Card> : <LiveRoom {...props} event={e} deleteButton={deleteButton}
+      unsaved={unsaved} onDraft={(cid, score) => setUnsaved(previous => ({ ...previous, [cid]: score }))}/>}
     {e.host === user.uid && !(live && assessmentOpen) && <>
       <dialog className="confirmation-dialog" ref={deleteDialog} aria-labelledby="delete-event-title"
         aria-describedby="delete-event-description">
@@ -83,7 +86,9 @@ export function EventRoom(props: RoomProps) {
   </>
 }
 
-function LiveRoom({ id, event: e, deleteButton, user, t, lang, assessmentOpen, onAssessmentChange }: RoomProps & { event: EventData; deleteButton: ReactNode }) {
+function LiveRoom({ id, event: e, deleteButton, user, t, lang, assessmentOpen, onAssessmentChange, unsaved, onDraft }: RoomProps & {
+  event: EventData; deleteButton: ReactNode; unsaved: Record<string, number | undefined>; onDraft: (cid: string, score?: number) => void
+}) {
   const [people, setPeople] = useState<Record<string, Member>>()
   const [votes, setVotes] = useState<Record<string, Vote[]>>({})
   const [groupVotes, setGroupVotes] = useState<Record<string, Vote[]>>({})
@@ -95,6 +100,12 @@ function LiveRoom({ id, event: e, deleteButton, user, t, lang, assessmentOpen, o
   const [busy, setBusy] = useState(false)
   const editDialog = useRef<HTMLDialogElement>(null)
   const [editing, setEditing] = useState(false)
+  const host = e.host === user.uid
+  const removeCategory = host ? (cid: string) => changeEvent(id, user, 'removeCategory', { category: cid }) : undefined
+  const lobbyRemoval = useCategoryRemoval(t, removeCategory, 'confirmLobbyRemoval')
+  const pending = e.active.filter(uid => !e.ready.includes(uid))
+  const pendingGuests = pending.filter(uid => uid !== e.host)
+  const votersDialog = useRef<HTMLDialogElement>(null)
   const [custom, setCustom] = useState('')
   const [addingCategory, setAddingCategory] = useState(false)
   const [categoryError, setCategoryError] = useState(false)
@@ -104,11 +115,11 @@ function LiveRoom({ id, event: e, deleteButton, user, t, lang, assessmentOpen, o
   const cancelSkip = useRef<HTMLButtonElement>(null)
   const [skipId, setSkipId] = useState<string>()
   const [skipError, setSkipError] = useState(false)
-  const host = e.host === user.uid
   const active = e.active.includes(user.uid)
   const done = people?.[user.uid]?.done
   const missed = done ? missedCategories(e, done) : []
-  const next = nextCategory(e)
+  const remaining = remainingCategories(e).length
+  const hasNext = remaining > 0
   const eligible = (e.phase === 'finished' ? e.order : e.revealed).filter(cid => !e.skipped?.includes(cid))
   const readable = eligible.filter(cid => done?.includes(cid))
   const score = eventRating(e, groupVotes, readable)
@@ -197,8 +208,6 @@ function LiveRoom({ id, event: e, deleteButton, user, t, lang, assessmentOpen, o
       </div>
     </div>}
   </dialog>
-  const skipCategory = host && <button className="assessment-skip" aria-haspopup="dialog" aria-label={t('skipCategory')} disabled={busy || addingCategory}
-    onClick={confirmSkip}>{t('skipShort')}</button>
   const canAddCategory = host && Object.keys(e.labels).length < 10
   function openCategoryDialog() {
     setCustom('')
@@ -206,9 +215,24 @@ function LiveRoom({ id, event: e, deleteButton, user, t, lang, assessmentOpen, o
     categoryDialog.current?.showModal()
     categoryInput.current?.focus()
   }
-  const addCategory = canAddCategory && <button aria-haspopup="dialog" disabled={busy || addingCategory}
-    onClick={openCategoryDialog}>{t('addNewCategory')}</button>
-  const addCategoryDialog = canAddCategory && <dialog className="confirmation-dialog" ref={categoryDialog}
+  function assessmentActions(saving = false) {
+    const voting = e.phase === 'voting'
+    const label = t(voting ? 'reveal' : hasNext ? 'next' : 'finish')
+    return <div className="action-bar assessment-actions" role="group" aria-label={t('assessmentActions')}>
+      <button className="icon-button" aria-haspopup="dialog" aria-label={t('skipCategory')} title={t('skipCategory')}
+        disabled={busy || addingCategory} onClick={confirmSkip}><Icon name="skip"/></button>
+      <button className="primary icon-button assessment-launch" aria-label={label} title={label}
+        disabled={busy || addingCategory || (voting && (saving || !canReveal(e)))}
+        onClick={() => void action(voting ? 'reveal' : 'advance', { category: e.current })}>
+        <Icon name={voting ? 'reveal' : hasNext ? 'next' : 'check'}/>
+      </button>
+      <button className="icon-button" aria-haspopup="dialog" aria-label={t('addNewCategory')} title={t('addNewCategory')}
+        disabled={!canAddCategory || busy || addingCategory} onClick={openCategoryDialog}><Icon name="plus"/></button>
+    </div>
+  }
+  const addCategory = canAddCategory && <button className="icon-button" aria-label={t('addCategory')} title={t('addCategory')}
+    aria-haspopup="dialog" disabled={busy || addingCategory} onClick={openCategoryDialog}><Icon name="plus"/></button>
+  const addCategoryDialog = host && <dialog className="confirmation-dialog" ref={categoryDialog}
     aria-labelledby="add-category-title">
     <form className="stack" onSubmit={async (event: FormEvent) => {
       event.preventDefault()
@@ -237,7 +261,7 @@ function LiveRoom({ id, event: e, deleteButton, user, t, lang, assessmentOpen, o
       <button className="primary" disabled={busy} onClick={() => void action('activate')}>{t('enter')}</button>
     </Card>}
     {inAssessment && catchingUp && <p className="notice" role="status">{t('catchup')} · {missed.length}</p>}
-    {category && <Rating key={category} title={categoryName(e, category, t)}
+    {category && <Rating key={category} failedScore={unsaved[category]} onFailure={score => onDraft(category, score)} title={categoryName(e, category, t)}
       value={(groupVotes[category] ?? votes[category])?.find(v => v.uid === user.uid)?.score} t={t}
       onSave={async score => {
         await saveVote(id, category, user, score)
@@ -246,13 +270,22 @@ function LiveRoom({ id, event: e, deleteButton, user, t, lang, assessmentOpen, o
       footer={saving => active && e.phase === 'voting' && category === e.current ? <>
         <p className="muted" role="status">{e.active.filter(uid => e.ready.includes(uid)).length}/{e.active.length} {t('voted')}</p>
         <progress max={e.active.length} value={e.active.filter(uid => e.ready.includes(uid)).length} aria-label={t('voted')}/>
-        {host ? <div className="assessment-actions">
-          {skipCategory}
-          {addCategory}
-          <button className="primary" disabled={!canReveal(e) || busy || saving || addingCategory}
-            onClick={() => void action('reveal', { category })}>{t('reveal')}</button>
-        </div>
-          : done?.includes(category) && <p>{t('wait')}</p>}
+        {host && pendingGuests.length > 0 && <div className="pending-voters">
+          <span role="status">{t('pendingVotes')} {pendingGuests.map(uid => people?.[uid]?.name ?? '…').join(', ')}</span>
+          <button aria-haspopup="dialog" onClick={() => votersDialog.current?.showModal()}>{t('manageVoters')}</button>
+          <dialog ref={votersDialog} className="confirmation-dialog" aria-labelledby="voters-title">
+            <div className="row"><h2 id="voters-title">{t('manageVoters')}</h2>
+              <button className="icon-button" aria-label={t('closeRating')} onClick={() => votersDialog.current?.close()}><Icon name="close"/></button>
+            </div>
+            <p>{t('pauseHint')}</p>
+            <ul className="clean participant-management">{pendingGuests.map(uid => <li className="row" key={uid}>
+              <span>{people?.[uid]?.name ?? '…'}</span>
+              <button disabled={busy} onClick={() => void action('pause', { target: uid, category })}>{t('pauseVote')}</button>
+            </li>)}</ul>
+            {error && <p role="alert">{t(error)}</p>}
+          </dialog>
+        </div>}
+        {host ? assessmentActions(saving) : done?.includes(category) && <p>{t('wait')}</p>}
       </> : null}/>}
     {inAssessment && e.phase === 'revealed' && !catchingUp && <section className="assessment-results">
       <h2>{categoryName(e, e.current, t)}</h2>
@@ -263,12 +296,10 @@ function LiveRoom({ id, event: e, deleteButton, user, t, lang, assessmentOpen, o
           </li>)}
         </ul> : readable.includes(e.current) ? <p role="status">{t('loading')}</p> : null}
       {celebration === e.current && <PrizeConfetti key={e.current} onFinish={finishCelebration}/>}
-      {host ? <div className="assessment-actions">
-        {skipCategory}
-        {addCategory}
-        <button className="primary" disabled={busy || addingCategory} onClick={() => void action('advance', { category: e.current })}>
-          {t(next ? 'next' : 'finish')}</button>
-      </div> : <p className="muted">{t('revealed')}</p>}
+      {host ? <>
+        <p className="remaining-categories muted" role="status">{t('categoriesLeft')} <strong>{remaining}</strong></p>
+        {assessmentActions()}
+      </> : <p className="muted">{t('revealed')}</p>}
     </section>}
   </>
   if (inAssessment) return <section className="live-assessment" aria-label={t('voting')}>
@@ -316,20 +347,23 @@ function LiveRoom({ id, event: e, deleteButton, user, t, lang, assessmentOpen, o
     </dialog>}
     {!editing && error && <p className="notice" role="alert">{t(error)}</p>}
     {e.phase === 'lobby' && <Card>
-      <h2>{t('categories')}</h2>
-      <ul className="clean">{e.order.map(cid => <li key={cid}>{categoryName(e, cid, t)}</li>)}</ul>
+      <div className="row"><h2>{t('categories')}</h2>{addCategory}</div>
+      <ul className="clean lobby-categories">{e.order.map(cid => {
+        const name = categoryName(e, cid, t)
+        return <li className="row" key={cid}><span>{name}</span>{lobbyRemoval.button({ id: cid, name })}</li>
+      })}</ul>
+      {lobbyRemoval.dialog}
       {host && !e.order.length && <p>{t('needCategory')}</p>}
     </Card>}
     {rating}
     {(eligible.length > 0 || !!e.skipped?.length || e.phase === 'finished') &&
       <Scores e={e} votes={groupVotes} people={people} t={t} lang={lang} readable={readable}>
-        {canAddCategory && <button className="icon-button" aria-label={t('addCategory')} title={t('addCategory')}
-          aria-haspopup="dialog" disabled={busy || addingCategory} onClick={openCategoryDialog}><Icon name="plus"/></button>}
+        {addCategory}
         <ScoreEditor t={t} disabled={busy} categories={editorCategories.map(cid => ({
           id: cid, name: categoryName(e, cid, t), skipped: e.skipped?.includes(cid),
           score: groupVotes[cid]?.find(v => v.uid === user.uid)?.score,
         }))} onSave={(cid, score) => saveVote(id, cid, user, score)}
-          onRemove={host ? cid => changeEvent(id, user, 'removeCategory', { category: cid }) : undefined}/>
+          onRemove={removeCategory}/>
       </Scores>}
     {addCategoryDialog}
     <section className="stack">
@@ -337,7 +371,7 @@ function LiveRoom({ id, event: e, deleteButton, user, t, lang, assessmentOpen, o
       {!host && active && e.phase !== 'finished' && <button disabled={busy} onClick={() => void action('leave')}>{t('leave')}</button>}
     </section>
     {notes && <Comments notes={notes} people={people} t={t} lang={lang}/>}
-    <div className="event-actions" role="group" aria-label={t('eventActions')}>
+    <div className="action-bar event-actions" role="group" aria-label={t('eventActions')}>
       {host && <>
         <button className="icon-button" aria-label={t('edit')} title={t('edit')} aria-haspopup="dialog"
           disabled={busy} onClick={() => {
@@ -347,7 +381,7 @@ function LiveRoom({ id, event: e, deleteButton, user, t, lang, assessmentOpen, o
           }}><Icon name="edit"/></button>
         <InviteControl user={user} id={id} members={e.members} disabled={busy} t={t}/>
       </>}
-      {(live || (host && (e.phase === 'lobby' || next))) && <button className="primary icon-button assessment-launch"
+      {(live || (host && (e.phase === 'lobby' || hasNext))) && <button className="primary icon-button assessment-launch"
         aria-label={t(live ? 'openAssessment' : 'start')} title={t(live ? 'openAssessment' : 'start')}
         disabled={busy || !e.order.length} onClick={() => live ? onAssessmentChange(true) : void action('start')}>
         <Icon name="play"/>
@@ -371,11 +405,52 @@ function EventHeader({ event, score, t, lang }: {
       </div>
       <div className="event-meta">
         <EventDate value={event.createdAt} lang={lang} t={t}/>
-        {event.tags.map(tag => <span className="pill" key={tag}>{localized(tag, t)}</span>)}
+        <span className="pill">{t(eventTypeOf(event.tags))}</span>
       </div>
     </div>
     {event.link && <a className="event-link" href={event.link} title={event.link} rel="noopener noreferrer" target="_blank">{event.link}</a>}
   </>
+}
+
+type CategoryItem = { id: string; name: string }
+
+function useCategoryRemoval(t: Translate, onRemove: ((id: string) => Promise<void>) | undefined,
+  message: 'confirmLobbyRemoval' | 'confirmRemoveCategory', afterRemove?: () => void) {
+  const confirmation = useRef<HTMLDialogElement>(null)
+  const [target, setTarget] = useState<CategoryItem>()
+  const [removing, setRemoving] = useState(false)
+  const [removeFailed, setRemoveFailed] = useState(false)
+  async function remove() {
+    if (!onRemove || !target || removing) return
+    setRemoving(true)
+    setRemoveFailed(false)
+    try {
+      await onRemove(target.id)
+      confirmation.current?.close()
+      afterRemove?.()
+    } catch { setRemoveFailed(true) }
+    finally { setRemoving(false) }
+  }
+  const button = (item: CategoryItem) => onRemove && <button className="danger icon-button" aria-haspopup="dialog"
+    aria-label={t('removeCategory') + ' ' + item.name} title={t('removeCategory')} onClick={() => {
+      setTarget(item)
+      setRemoveFailed(false)
+      confirmation.current?.showModal()
+    }}><Icon name="trash"/></button>
+  const dialog = onRemove && <dialog className="confirmation-dialog" ref={confirmation} aria-labelledby="remove-category-title"
+      aria-describedby="remove-category-name remove-category-description" onCancel={event => { if (removing) event.preventDefault() }}>
+      <div className="stack">
+        <h2 id="remove-category-title">{t('removeCategory')}</h2>
+        <p id="remove-category-name"><strong>{target?.name}</strong></p>
+        <p id="remove-category-description">{t(message)}</p>
+        {removeFailed && <p role="alert">{t('failed')}</p>}
+        <div className="actions confirmation-actions">
+          <button disabled={removing} onClick={() => confirmation.current?.close()}>{t('cancel')}</button>
+          <button className="danger" disabled={removing} onClick={() => void remove()}>{t('removeCategory')}</button>
+        </div>
+      </div>
+    </dialog>
+  return { button, dialog }
 }
 
 function ScoreEditor({ t, categories, disabled, onSave, onRemove }: {
@@ -384,14 +459,14 @@ function ScoreEditor({ t, categories, disabled, onSave, onRemove }: {
   onRemove?: (id: string) => Promise<void>
 }) {
   const dialog = useRef<HTMLDialogElement>(null)
-  const confirmation = useRef<HTMLDialogElement>(null)
-  const [target, setTarget] = useState<{ id: string; name: string }>()
-  const [removing, setRemoving] = useState(false)
-  const [removeFailed, setRemoveFailed] = useState(false)
   const title = useRef<HTMLHeadingElement>(null)
   const [selectedId, setSelectedId] = useState<string>()
   const [pending, setPending] = useState<number>()
   const [failed, setFailed] = useState(false)
+  const removal = useCategoryRemoval(t, onRemove, 'confirmRemoveCategory', () => {
+    if (categories.length === 1) dialog.current?.close()
+    else title.current?.focus({ preventScroll: true })
+  })
   const category = categories.find(item => item.id === selectedId && !item.skipped)
   const saving = pending !== undefined
   useEffect(() => {
@@ -403,18 +478,6 @@ function ScoreEditor({ t, categories, disabled, onSave, onRemove }: {
   function showList() {
     setSelectedId(undefined)
     setFailed(false)
-  }
-  async function remove() {
-    if (!onRemove || !target || removing) return
-    setRemoving(true)
-    setRemoveFailed(false)
-    try {
-      await onRemove(target.id)
-      confirmation.current?.close()
-      if (categories.length === 1) dialog.current?.close()
-      else title.current?.focus({ preventScroll: true })
-    } catch { setRemoveFailed(true) }
-    finally { setRemoving(false) }
   }
   async function save(id: string, score: number) {
     if (saving) return
@@ -450,45 +513,28 @@ function ScoreEditor({ t, categories, disabled, onSave, onRemove }: {
           </div> : <button className="row score-choice" onClick={() => setSelectedId(item.id)}>
             <span>{item.name}</span><strong>{item.score ?? '—'}</strong>
           </button>}
-          {onRemove && <button className="danger icon-button" aria-haspopup="dialog"
-            aria-label={t('removeCategory') + ' ' + item.name} title={t('removeCategory')} onClick={() => {
-              setTarget(item)
-              setRemoveFailed(false)
-              confirmation.current?.showModal()
-            }}><Icon name="trash"/></button>}
+          {removal.button(item)}
         </div>)}
         {saving && <p role="status">{t('savingScore')}</p>}
         {failed && <p role="alert">{t('failed')}</p>}
       </div>
     </dialog>
-    {onRemove && <dialog className="confirmation-dialog" ref={confirmation} aria-labelledby="remove-category-title"
-      aria-describedby="remove-category-name remove-category-description" onCancel={event => { if (removing) event.preventDefault() }}>
-      <div className="stack">
-        <h2 id="remove-category-title">{t('removeCategory')}</h2>
-        <p id="remove-category-name"><strong>{target?.name}</strong></p>
-        <p id="remove-category-description">{t('confirmRemoveCategory')}</p>
-        {removeFailed && <p role="alert">{t('failed')}</p>}
-        <div className="actions confirmation-actions">
-          <button disabled={removing} onClick={() => confirmation.current?.close()}>{t('cancel')}</button>
-          <button className="danger" disabled={removing} onClick={() => void remove()}>{t('removeCategory')}</button>
-        </div>
-      </div>
-    </dialog>}
+    {removal.dialog}
   </>
 }
 
-function Rating({ title, value, t, footer, onSave }: {
+function Rating({ title, value, t, footer, onSave, failedScore, onFailure }: {
+  failedScore?: number; onFailure: (score?: number) => void
   title: string; value?: number; t: Translate; footer: (saving: boolean) => ReactNode;
   onSave: (v: number) => Promise<void>
 }) {
   const [draft, setDraft] = useState<number>()
   const [saving, setSaving] = useState(false)
-  const [failed, setFailed] = useState(false)
   const saveTimer = useRef<number | undefined>(undefined)
   const queued = useRef<number | undefined>(undefined)
   const writing = useRef(false)
   const dragging = useRef(false)
-  const selected = draft ?? value
+  const selected = draft ?? failedScore ?? value
   async function saveQueuedScores() {
     if (writing.current) return
     writing.current = true
@@ -500,7 +546,7 @@ function Rating({ title, value, t, footer, onSave }: {
         catch {
           if (queued.current === undefined && saveTimer.current === undefined) {
             setDraft(undefined)
-            setFailed(true)
+            onFailure(next)
           }
         }
       }
@@ -511,7 +557,7 @@ function Rating({ title, value, t, footer, onSave }: {
   }
   function select(score: number) {
     setDraft(score)
-    setFailed(false)
+    if (failedScore !== undefined) onFailure()
     setSaving(true)
     queued.current = undefined
     window.clearTimeout(saveTimer.current)
@@ -556,8 +602,14 @@ function Rating({ title, value, t, footer, onSave }: {
           onPointerCancel={() => { dragging.current = false; setDraft(undefined) }}/>
       </div>
     </div>
-    {failed && <p role="alert">{t('failed')}</p>}
-    {footer(saving)}
+    {failedScore !== undefined && <div className="stack">
+      <span role="alert">{t('voteFailed')} {failedScore}.</span>
+      <div className="actions">
+        <button onClick={() => onFailure()}>{t('discardScore')}</button>
+        <button className="primary" onClick={() => select(failedScore)}>{t('retry')}</button>
+      </div>
+    </div>}
+    {footer(saving || failedScore !== undefined)}
   </Card>
 }
 function Scores({ e, votes, people, t, lang, readable, children }: {
@@ -572,8 +624,9 @@ function Scores({ e, votes, people, t, lang, readable, children }: {
     </div>
     {categories.map(cid => {
       const name = categoryName(e, cid, t)
-      if (e.skipped?.includes(cid)) return <div className="row skipped-category" key={cid}>
-        <span>{name}</span><span className="muted">{t('skippedCategory')}</span>
+      if (e.skipped?.includes(cid)) return <div className="skipped-category" key={cid}>
+        <strong className="category-score" aria-hidden="true">-</strong>
+        <span>{name}<span className="visually-hidden"> {t('skippedCategory')}</span></span>
       </div>
       const ratings = readable.includes(cid) ? votes[cid] ?? [] : []
       return <details key={cid}>

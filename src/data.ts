@@ -5,7 +5,7 @@ import {
   onSnapshot, orderBy, query, runTransaction, serverTimestamp, setDoc, updateDoc, where, writeBatch,
   type DocumentSnapshot, type Firestore,
 } from 'firebase/firestore'
-import { advanceAssessment, average, canReveal, defaults, missedCategories, nextCategory, ratedCategories, validScore, type Details, type EventData, type Member, type Note, type Vote } from './domain'
+import { advanceAssessment, average, canReveal, builtIns, eventTypeOf, suggestedCategories, missedCategories, nextCategory, ratedCategories, validScore, type Details, type EventData, type Member, type Note, type Vote } from './domain'
 import { resolveTheme, type ThemeId } from './themes'
 
 export const demo = import.meta.env.VITE_USE_EMULATORS === 'true'
@@ -104,7 +104,7 @@ export async function createEvent(u: User, details: Details) {
   const ref = doc(collection(db(), 'events'))
   const batch = writeBatch(db())
   batch.set(ref, {
-    ...details, host: u.uid, phase: 'lobby', current: '', order: [...defaults], revealed: [], priority: [],
+    ...details, host: u.uid, phase: 'lobby', current: '', order: suggestedCategories(eventTypeOf(details.tags)), revealed: [], priority: [],
     labels: {}, members: [u.uid], active: [u.uid], blocked: [], ready: [], scored: [],
     createdAt: serverTimestamp(), updatedAt: serverTimestamp(),
   })
@@ -184,7 +184,7 @@ export async function deleteEvent(id: string, user: User) {
   })
   // The roster includes everyone who joined, including participants the host removed.
   const participants = new Set([...e.members, ...e.blocked])
-  const categories = new Set([...e.order, ...defaults, ...(e.removedCustomIds ?? [])])
+  const categories = new Set([...e.order, ...builtIns, ...(e.removedCustomIds ?? [])])
   const pointers = await getDocsFromServer(collection(ref, 'invitations'))
   const children = [invite(id), doc(ref, 'private', 'invite'), ...pointers.docs.map(item => item.ref)]
   for (const uid of participants) {
@@ -298,7 +298,7 @@ export function acceptInvitation(attempt: Invitation, u: User) {
   return admit(attempt.eventId, attempt.host, '', u, attempt.id)
 }
 
-type Action = 'start' | 'reveal' | 'advance' | 'activate' | 'leave' | 'remove' | 'restore' | 'category' | 'details' | 'skipCategory' | 'removeCategory'
+type Action = 'pause' | 'start' | 'reveal' | 'advance' | 'activate' | 'leave' | 'remove' | 'restore' | 'category' | 'details' | 'skipCategory' | 'removeCategory'
 function without(list: string[], value: string) { return list.filter(v => v !== value) }
 export async function changeEvent(id: string, u: User, action: Action, options: {
   target?: string; label?: string; details?: Details; category?: string
@@ -313,6 +313,15 @@ export async function changeEvent(id: string, u: User, action: Action, options: 
     switch (action) {
       case 'details':
         changed = { ...options.details }
+        if (e.phase === 'lobby' && options.details && eventTypeOf(e.tags) !== eventTypeOf(options.details.tags) &&
+          JSON.stringify(e.order) === JSON.stringify(suggestedCategories(eventTypeOf(e.tags)))) {
+          changed.order = suggestedCategories(eventTypeOf(options.details.tags))
+        }
+        break
+      case 'pause':
+        if (e.phase !== 'voting' || e.current !== options.category || target === e.host ||
+          !e.active.includes(target) || e.ready.includes(target)) throw new Error('stale')
+        changed = { active: without(e.active, target) }
         break
       case 'start': {
         const current = nextCategory(e)
@@ -340,14 +349,14 @@ export async function changeEvent(id: string, u: User, action: Action, options: 
       case 'removeCategory': {
         const cid = options.category
         if (!cid || !e.order.includes(cid) ||
-          (e.phase !== 'finished' && !e.revealed.includes(cid) && !e.skipped?.includes(cid))) throw new Error('category')
+          (e.phase !== 'lobby' && e.phase !== 'finished' && !e.revealed.includes(cid) && !e.skipped?.includes(cid))) throw new Error('category')
         const edited = { ...e, order: without(e.order, cid), revealed: without(e.revealed, cid), scored: without(e.scored, cid) }
         changed = { order: edited.order, revealed: edited.revealed, scored: edited.scored }
         if (Object.hasOwn(e.labels, cid)) {
           const labels = { ...e.labels }
           delete labels[cid]
           changed.labels = labels
-          changed.removedCustomIds = [...(e.removedCustomIds ?? []), cid]
+          if (e.phase !== 'lobby') changed.removedCustomIds = [...(e.removedCustomIds ?? []), cid]
         }
         if (e.skipped?.includes(cid)) changed.skipped = without(e.skipped, cid)
         if (e.current === cid) Object.assign(changed, advanceAssessment(edited))
@@ -441,7 +450,10 @@ export const watchEvent = (id: string, callback: (e: EventData) => void, fail: (
     else fail(new Error('missing'))
   }, fail)
 export const watchPeople = (id: string, callback: (people: Record<string, Member>) => void) =>
-  onSnapshot(collection(event(id), 'people'), s => callback(Object.fromEntries(s.docs.map(d => [d.id, d.data() as Member]))), noop)
+  onSnapshot(collection(event(id), 'people'), { includeMetadataChanges: true }, s => {
+    // Group vote reads require the server to have committed the participant's done list.
+    if (!s.metadata.hasPendingWrites) callback(Object.fromEntries(s.docs.map(d => [d.id, d.data() as Member])))
+  }, noop)
 export const watchVotes = (id: string, cid: string, uid: string, group: boolean, callback: (votes: Vote[]) => void) =>
   group ? onSnapshot(collection(event(id), 'categories', cid, 'votes'),
     s => callback(s.docs.map(d => ({ uid: d.id, score: d.data().score }))), noop)

@@ -26,11 +26,12 @@ service cloud.firestore {
     function host(e) { return signed() && me() == e.host; }
     function deletingHost(e) { return host(e) && deleting(e); }
     function deletedPath(id) { return /databases/$(database)/documents/deletedEvents/$(id); }
-    function defaults() { return ['atmosphere', 'enjoyment', 'food']; }
+    function defaults() { return ['atmosphere', 'enjoyment', 'food', 'meal', 'ambience', 'drinks', 'value',
+      'gameplay', 'facilities', 'location', 'activities', 'performance', 'venue', 'experience', 'overallExperience']; }
     function validMetadata(e) {
       return e.name is string && e.name.size() > 0 && e.name.size() <= 100
         && e.link is string && e.link.size() <= 2048 && (e.link == '' || e.link.matches('https?://.+'))
-        && e.tags is list && e.tags.size() <= 6 && e.tags.hasOnly(['restaurant', 'cafe', 'sport', 'outdoors', 'culture', 'other']);
+        && e.tags is list && e.tags.size() == 1 && e.tags.hasOnly(['restaurant', 'cafe', 'sport', 'outdoors', 'culture', 'other']);
     }
     function validInvite(code) { return code is string && code.matches('[A-Za-z0-9]{6}'); }
     function friendVersion(a) {
@@ -100,9 +101,17 @@ service cloud.firestore {
         && old.members.size() < 20 && next.members == old.members.concat([uid])
         && next.blocked == old.blocked.removeAll([uid]) && exists(personPath(id, uid));
     }
+    function preservesOrder(old, next) {
+      let removed = old.removeAll(next);
+      let added = next.removeAll(old);
+      return old.removeAll(removed) == next.removeAll(added);
+    }
     function metadata(old, next, fields) {
-      return fields.hasOnly(['name','link','tags','order','updatedAt']) && validMetadata(next)
+      // A category-only edit can preserve legacy tags until event details are saved.
+      return fields.hasOnly(['name','link','tags','order','updatedAt'])
+        && (fields.hasOnly(['order','updatedAt']) || validMetadata(next))
         && (next.order == old.order || (old.phase == 'lobby'
+          && preservesOrder(old.order, next.order)
           && next.order.hasAll(old.labels.keys()) && next.order.hasOnly(defaults().concat(old.labels.keys()))
           && next.order.size() == next.order.toSet().size()));
     }
@@ -115,6 +124,20 @@ service cloud.firestore {
         && next.labels.diff(old.labels).affectedKeys().hasOnly([cid])
         && next.labels[cid] is string && next.labels[cid].size() > 0 && next.labels[cid].size() <= 60
         && next.priority == (old.phase in ['voting','revealed'] ? old.priority.concat([cid]) : old.priority);
+    }
+    function removeLobbyCategory(old, next, fields) {
+      let removed = old.order.removeAll(next.order);
+      return fields.hasOnly(['labels','order','updatedAt'])
+        && removed.size() == 1 && removed[0] in old.labels
+        && next.order == old.order.removeAll(removed)
+        && next.labels.diff(old.labels).affectedKeys().hasOnly(removed)
+        && !(removed[0] in next.labels);
+    }
+    function pausePending(old, next, fields) {
+      let paused = old.active.removeAll(next.active);
+      return old.phase == 'voting' && fields.hasOnly(['active','updatedAt'])
+        && paused.size() == 1 && paused[0] != old.host && !(paused[0] in old.ready)
+        && next.active == old.active.removeAll(paused);
     }
     function pendingCategories(e) {
       return e.order.removeAll(e.revealed).removeAll(e.scored).removeAll(e.get('skipped', []));
@@ -180,7 +203,9 @@ service cloud.firestore {
               ? validCategoryRemoval(old, next, fields)
             : fields.hasAny(['skipped']) ? skipCategory(old, next, fields)
             : fields.hasAny(['phase']) ? transition(old, next, fields)
-            : fields.hasAny(['labels']) ? category(old, next, fields)
+            : fields.hasAny(['active']) ? pausePending(old, next, fields)
+            : fields.hasAny(['labels']) ? (old.phase == 'lobby' && next.order.size() <= old.order.size()
+              ? removeLobbyCategory(old, next, fields) : category(old, next, fields))
             : metadata(old, next, fields)))
         : fields.hasAny(['members']) ? join(id, old, next, fields)
         : fields.hasAny(['active']) ? activeChange(id, old, next, fields)

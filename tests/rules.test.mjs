@@ -50,6 +50,59 @@ function beginDeletion(d) {
   batch.set(doc(d, 'deletedEvents', 'dinner'), { deletedAt: serverTimestamp() })
   return batch.commit()
 }
+test('creating and editing an event requires one supported type', async () => {
+  const host = db('host')
+  async function create(tags) {
+    const ref = doc(host, 'events', 'single-type')
+    const batch = writeBatch(host)
+    batch.set(ref, { ...base, tags })
+    batch.set(doc(ref, 'people', 'host'), person)
+    return batch.commit()
+  }
+  for (const tags of [[], ['sport', 'restaurant'], ['sport', 'sport'], ['unknown']]) {
+    await assertFails(create(tags))
+    await assertFails(updateDoc(event(host), { tags, updatedAt: serverTimestamp() }))
+  }
+  await assertSucceeds(create(['other']))
+  await assertSucceeds(updateDoc(event(host), { tags: ['sport'], updatedAt: serverTimestamp() }))
+})
+
+test('host edits lobby categories only before voting', async () => {
+  const host = event(db('host'))
+  const cid = '12345678-1234-1234-1234-123456789abc'
+  const rename = { order: [cid], labels: { [cid]: 'Music' }, updatedAt: serverTimestamp() }
+  await assertFails(updateDoc(event(db('guest')), rename))
+  await assertFails(updateDoc(host, { ...rename, labels: { [cid]: '' } }))
+  await assertFails(updateDoc(host, { ...rename, labels: { [cid]: 'A', extra: 'invalid' } }))
+  await assertFails(updateDoc(host, rename))
+  await assertSucceeds(updateDoc(host, { ...rename, order: [category, cid] }))
+  await assertFails(updateDoc(host, { labels: { [cid]: 'Renamed' }, updatedAt: serverTimestamp() }))
+  await assertFails(updateDoc(host, { order: [cid, category], updatedAt: serverTimestamp() }))
+  await assertSucceeds(updateDoc(host, { order: [category], labels: {}, updatedAt: serverTimestamp() }))
+  await assertSucceeds(updateDoc(host, { order: [category, 'gameplay'], updatedAt: serverTimestamp() }))
+  await assertFails(updateDoc(host, { order: ['gameplay', category], updatedAt: serverTimestamp() }))
+  await start()
+  await assertFails(updateDoc(host, rename))
+})
+
+test('host may pause only pending guests without revoking access', async () => {
+  await join('guest')
+  const guest = event(db('guest'))
+  const host = event(db('host'))
+  await updateDoc(guest, { active: arrayUnion('guest') })
+  const pause = { active: ['host'], updatedAt: serverTimestamp() }
+  await assertFails(updateDoc(host, pause))
+  await start()
+  await assertFails(updateDoc(guest, pause))
+  await assertFails(updateDoc(host, { ...pause, active: ['guest'] }))
+  await assertSucceeds(updateDoc(host, pause))
+  await assertSucceeds(getDoc(guest))
+  await assertSucceeds(updateDoc(guest, { active: arrayUnion('guest') }))
+  await rate('guest', 8)
+  await assertFails(updateDoc(host, pause))
+  await assertFails(getDoc(vote(db('host'), 'guest')))
+})
+
 async function start() {
   await updateDoc(event(db('host')), { phase: 'voting', current: category, updatedAt: serverTimestamp() })
 }

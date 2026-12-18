@@ -1,11 +1,11 @@
-import { Fragment, StrictMode, useEffect, useLayoutEffect, useState, type ReactNode } from 'react'
+import { Fragment, StrictMode, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { getRedirectResult, onAuthStateChanged, signOut, type User } from 'firebase/auth'
 import { auth, createEvent, fetchEventRating, getLinkInvitation, joinEvent, login, saveDisplayName, saveTheme, shortCode, usesPopupLogin,
   validateCachedAccess, watchHistory, watchPreferences, type Preferences } from './data'
-import { type EventData } from './domain'
+import { eventTypeOf, type EventData } from './domain'
 import { dateOf, forget, forgetEvent, read, save, savedEventIds, setTrusted, trusted } from './cache'
-import { formatEventScore, localized, translator, type Key, type Lang, type Translate } from './i18n'
+import { formatEventScore, translator, type Key, type Lang, type Translate } from './i18n'
 import { EventRoom } from './room'
 import { FriendsPage, NotificationBell, NotificationsPage, NotificationsProvider } from './invitations'
 import { Card, DetailsForm, EventDate } from './controls'
@@ -110,6 +110,18 @@ function Install({ t }: { t: Translate }) {
 function App() {
   useVisualViewport()
   const [route, setRoute] = useState(location.pathname)
+  const previousRoute = useRef(route)
+  useLayoutEffect(() => {
+    if (previousRoute.current === route) return
+    previousRoute.current = route
+    if (document.hidden || matchMedia('(prefers-reduced-motion: reduce)').matches) return
+    // Opacity keeps fixed action bars anchored and the incoming controls interactive.
+    const page = document.querySelector('main:not([hidden])')
+    const fade = page?.animate?.([{ opacity: 0 }, { opacity: 1 }], {
+      id: 'page-enter', duration: 200, easing: 'ease-out',
+    })
+    return () => fade?.cancel()
+  }, [route])
   const [lang, setLang] = useState<Lang>(() => localStorage.getItem('lang') === 'en' ? 'en' : 'uk')
   const [user, setUser] = useState<User | null | undefined>(auth ? undefined : null)
   const [preferences, setPreferences] = useState<{ uid: string; settings: Preferences }>()
@@ -348,7 +360,7 @@ function HistoryEntry({ event, uid, online, t, lang }: { event: EventData; uid: 
   const rating = online ? score : read<number>(uid, scoreKey) ?? null
   return <button className="event-preview" onClick={() => navigate('/event/' + event.id)}>
     <span><strong>{event.name}</strong><EventDate value={event.createdAt} lang={lang} t={t}/>
-    {event.tags.length > 0 && <span className="muted">{event.tags.map(tag => localized(tag, t)).join(' · ')}</span>}</span>
+    <span className="muted">{t(eventTypeOf(event.tags))}</span></span>
     {rating === null ? <span aria-hidden="true">↗</span> : <span className="event-score" aria-label={t('overall') + ' ' + formatEventScore(rating, lang)}>
       {formatEventScore(rating, lang)}
     </span>}
@@ -359,6 +371,7 @@ function Join({ code, user, online, t }: { code: string; user: User; online: boo
   const [busy, setBusy] = useState(false)
   const [failed, setFailed] = useState(false)
   const [preview, setPreview] = useState<Awaited<ReturnType<typeof getLinkInvitation>>>()
+  const [attempt, setAttempt] = useState(0)
   const [previewError, setPreviewError] = useState(false)
   useEffect(() => {
     if (!online) return
@@ -369,16 +382,26 @@ function Join({ code, user, online, t }: { code: string; user: User; online: boo
       setPreviewError(false)
     }, () => { if (active) setPreviewError(true) })
     return () => { active = false }
-  }, [code, online])
+  }, [code, online, attempt])
+  if (preview === null || previewError) return <Card className="invite-screen invite-reveal">
+    <h1>{t('invalidInvite')}</h1>
+    <p role="alert">{t(previewError ? 'invitationLoadFailed' : 'freshLink')}</p>
+    {previewError && <button className="primary invite-accept" disabled={!online} onClick={() => {
+      setPreviewError(false)
+      setPreview(undefined)
+      setAttempt(value => value + 1)
+    }}>{t('retry')}</button>}
+    <button onClick={() => navigate('/', null, true)}>{t('history')}</button>
+  </Card>
   return <Card className="invite-screen invite-reveal">
     <div className="invite-emblem"><Icon name="invite"/></div>
     {preview?.title ? <>
       <h1>{preview.title}</h1>
       {preview.hostName && <p className="invite-host">{t('invitedBy')} <strong>{preview.hostName}</strong></p>}
     </> : <h1>{t('invited')}</h1>}
-    {(failed || preview === null) && <p role="alert">{t('joinError')}</p>}
-    {preview === undefined && online && !previewError && <p role="status">{t('loading')}</p>}
-    <button className="primary invite-accept" disabled={!online || busy || preview === null || (!preview && !previewError)} onClick={async () => {
+    {failed && <p role="alert">{t('joinError')}</p>}
+    {preview === undefined && online && <p role="status">{t('loading')}</p>}
+    <button className="primary invite-accept" disabled={!online || busy || !preview} onClick={async () => {
       setBusy(true); setFailed(false)
       try {
         const id = await joinEvent(code, user)
@@ -386,8 +409,13 @@ function Join({ code, user, online, t }: { code: string; user: User; online: boo
           history.replaceState(null, '', '/event/' + id)
           dispatchEvent(new PopStateEvent('popstate'))
         }
-      } catch { setFailed(true) } finally { setBusy(false) }
+      } catch {
+        setFailed(true)
+        setPreview(undefined)
+        setAttempt(value => value + 1)
+      } finally { setBusy(false) }
     }}>{t('acceptEventInvite')}</button>
+    {failed && <button onClick={() => navigate('/', null, true)}>{t('history')}</button>}
   </Card>
 }
 
